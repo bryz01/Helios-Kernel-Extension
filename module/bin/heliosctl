@@ -115,10 +115,59 @@ EOF
     chmod 600 "$CONFIG_FILE" 2>/dev/null || true
 }
 
+# Precomputed control characters for zero-fork POSIX builtins
+_CR="$(printf '\r')"
+_TAB="$(printf '\t')"
+_NL='
+'
+_CFG_CACHE_LOADED=0
+
+load_cfg_cache() {
+    _CFG_CACHE_LOADED=1
+    _cfg_saved_json=""
+    _cfg_first=1
+    [ -f "$CONFIG_FILE" ] || return 0
+    while IFS= read -r _cline || [ -n "$_cline" ]; do
+        _cline="${_cline%"$_CR"}"
+        case "$_cline" in
+            ''|'#'*) continue ;;
+            *=*)
+                _ck="${_cline%%=*}"
+                _cv="${_cline#*=}"
+                case "$_ck" in
+                    ''|*[!a-zA-Z0-9_]*) continue ;;
+                esac
+                eval "_CC_${_ck}=\"\$_cv\""
+                if [ $_cfg_first -eq 1 ]; then
+                    _cfg_first=0
+                else
+                    _cfg_saved_json="${_cfg_saved_json},"
+                fi
+                _cfg_saved_json="${_cfg_saved_json}\"$_ck\":$(json_str "$_cv")"
+                ;;
+        esac
+    done < "$CONFIG_FILE"
+}
+
 cfg_get() {
     _key="$1"
+    if [ "$_CFG_CACHE_LOADED" -eq 1 ]; then
+        case "$_key" in
+            ''|*[!a-zA-Z0-9_]*) return 0 ;;
+        esac
+        eval "printf '%s' \"\${_CC_${_key}:-}\""
+        return 0
+    fi
     [ -f "$CONFIG_FILE" ] || return 0
-    awk -F= -v k="$_key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$CONFIG_FILE" 2>/dev/null | tr -d '\r'
+    while IFS= read -r _cline || [ -n "$_cline" ]; do
+        _cline="${_cline%"$_CR"}"
+        case "$_cline" in
+            "${_key}="*)
+                printf '%s' "${_cline#*=}"
+                return 0
+                ;;
+        esac
+    done < "$CONFIG_FILE"
 }
 
 cfg_set() {
@@ -141,12 +190,21 @@ cfg_set() {
     fi
     rm -f "$_tmp" 2>/dev/null || true
     chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+    if [ "$_CFG_CACHE_LOADED" -eq 1 ]; then
+        eval "_CC_${_key}=\"\$_val\""
+    fi
 }
 
 json_str() {
-    # Emit a valid JSON double-quoted string with safe escaping (toybox/mawk/gawk compatible)
+    # Fast path: zero forks for plain values without quotes, backslashes, tabs, CR/LF, or control chars
+    case "$1" in
+        '') printf '""'; return 0 ;;
+        *\\*|*\"*|*"$_NL"*|*"$_CR"*|*"$_TAB"*|*[[:cntrl:]]*) ;;
+        *) printf '"%s"' "$1"; return 0 ;;
+    esac
+    # Single-awk fallback (toybox/mawk/gawk compatible — zero gsub backslash dialect quirks)
     printf '%s' "$1" | awk '
-        BEGIN { ORS=""; first=1 }
+        BEGIN { ORS=""; first=1; print "\"" }
         {
             if (!first) printf "\\n"
             first=0
@@ -164,8 +222,8 @@ json_str() {
             }
             printf "%s", out
         }
-        END { }
-    ' | awk 'BEGIN { ORS=""; print "\"" } { print } END { print "\"" }'
+        END { print "\"" }
+    '
 }
 
 read_raw() {
@@ -173,9 +231,26 @@ read_raw() {
     cat "$1" 2>/dev/null
 }
 
+read_one_into() {
+    # Usage: read_one_into varname /path/to/file  (zero forks, zero subshells)
+    _roi_val=""
+    if [ -r "$2" ] && { IFS= read -r _roi_val < "$2" 2>/dev/null || [ -n "$_roi_val" ]; }; then
+        _roi_val="${_roi_val%"$_CR"}"
+        eval "$1=\"\$_roi_val\""
+        return 0
+    fi
+    eval "$1=\"\""
+    return 1
+}
+
 read_one() {
     [ -r "$1" ] || return 1
-    awk 'NR==1 { gsub(/\r/, ""); print; exit }' "$1" 2>/dev/null
+    _ro_val=""
+    if IFS= read -r _ro_val < "$1" 2>/dev/null || [ -n "$_ro_val" ]; then
+        printf '%s' "${_ro_val%"$_CR"}"
+        return 0
+    fi
+    return 1
 }
 
 is_int() {
@@ -335,27 +410,35 @@ daemon_running() {
 }
 
 # --- Telemetry JSON emitters ---
-emit_thermal_zones_json() {
-    printf '['
+emit_thermal_zones_and_soc() {
+    _zones_json="["
+    _soc_found=""
     _first=1
     if [ -d "$THERM_ZONE_DIR" ]; then
         for _z in "$THERM_ZONE_DIR"/thermal_zone*; do
             [ -r "$_z/type" ] && [ -r "$_z/temp" ] || continue
-            _name="$(read_one "$_z/type")"
-            _temp="$(read_one "$_z/temp")"
+            read_one_into _name "$_z/type" || continue
+            read_one_into _temp "$_z/temp" || continue
             is_int "$_temp" || continue
+            if [ -z "$_soc_found" ] && [ "$_name" = "soc_max" ]; then
+                _soc_found="$_temp"
+            fi
             # Keep relevant zones to stay fast and compact
             case "$_name" in
                 soc_max|cpu*|gpu*|ap_ntc*|battery*|charger*|pmic*|skin*|ts_*|lvts*)
-                    [ $_first -eq 1 ] || printf ','
+                    [ $_first -eq 1 ] || _zones_json="${_zones_json},"
                     _first=0
-                    printf '{"zone":%s,"type":%s,"temp_mc":%d}' \
-                        "$(json_str "$(basename "$_z")")" "$(json_str "$_name")" "$_temp"
+                    _zbase="${_z##*/}"
+                    _zones_json="${_zones_json}{\"zone\":\"${_zbase}\",\"type\":$(json_str "$_name"),\"temp_mc\":${_temp}}"
                     ;;
             esac
         done
     fi
-    printf ']'
+    _zones_json="${_zones_json}]"
+    if [ -z "$_soc_found" ] && [ -r "$THERM_SYS_DIR/cpu_temp" ]; then
+        _soc_found="$(awk -F, '{ max=0; for(i=1;i<=NF;i++){ gsub(/[[:space:]]/,"",$i); if($i+0>max) max=$i+0 } if(max>0) print max }' "$THERM_SYS_DIR/cpu_temp" 2>/dev/null)"
+        is_int "$_soc_found" || _soc_found=""
+    fi
 }
 
 emit_eem_json() {
@@ -410,11 +493,11 @@ emit_cpu_oc_json() {
     [ -d "$CPU_OC_DIR" ] && [ -r "$CPU_OC_DIR/status" ] && _avail="true"
     _lk=""; _bk=""; _lu=""; _bu=""; _chk=""; _stat=""; _log=""
     if [ "$_avail" = "true" ]; then
-        _lk="$(read_one "$CPU_OC_DIR/little_khz" 2>/dev/null || true)"
-        _bk="$(read_one "$CPU_OC_DIR/big_khz" 2>/dev/null || true)"
-        _lu="$(read_one "$CPU_OC_DIR/little_uv" 2>/dev/null || true)"
-        _bu="$(read_one "$CPU_OC_DIR/big_uv" 2>/dev/null || true)"
-        _chk="$(read_one "$CPU_OC_DIR/check" 2>/dev/null || true)"
+        read_one_into _lk "$CPU_OC_DIR/little_khz" || true
+        read_one_into _bk "$CPU_OC_DIR/big_khz" || true
+        read_one_into _lu "$CPU_OC_DIR/little_uv" || true
+        read_one_into _bu "$CPU_OC_DIR/big_uv" || true
+        read_one_into _chk "$CPU_OC_DIR/check" || true
         _stat="$(read_raw "$CPU_OC_DIR/status" 2>/dev/null || true)"
         _log="$(read_raw "$CPU_OC_DIR/log" 2>/dev/null || true)"
     fi
@@ -428,15 +511,15 @@ emit_gpu_json() {
     [ -d "$GPU_DIR" ] && [ -r "$GPU_DIR/volt_offset_steps" ] && _avail="true"
     _vs=""; _khz=""; _uv=""; _stat=""; _gstat=""; _opp=""; _lim=""; _clk=""
     if [ "$_avail" = "true" ]; then
-        _vs="$(read_one "$GPU_DIR/volt_offset_steps" 2>/dev/null || true)"
-        _khz="$(read_one "$GPU_DIR/oc_khz" 2>/dev/null || true)"
-        _uv="$(read_one "$GPU_DIR/oc_uv" 2>/dev/null || true)"
+        read_one_into _vs "$GPU_DIR/volt_offset_steps" || true
+        read_one_into _khz "$GPU_DIR/oc_khz" || true
+        read_one_into _uv "$GPU_DIR/oc_uv" || true
         _stat="$(read_raw "$GPU_DIR/oc_status" 2>/dev/null || true)"
     fi
     [ -r "$GPU_PROC_DIR/gpufreq_status" ] && _gstat="$(read_raw "$GPU_PROC_DIR/gpufreq_status" 2>/dev/null || true)"
     [ -r "$GPU_PROC_DIR/gpu_working_opp_table" ] && _opp="$(read_raw "$GPU_PROC_DIR/gpu_working_opp_table" 2>/dev/null || true)"
     [ -r "$GPU_PROC_DIR/limit_table" ] && _lim="$(read_raw "$GPU_PROC_DIR/limit_table" 2>/dev/null || true)"
-    [ -r "$GPU_SYS_CLOCK" ] && _clk="$(read_one "$GPU_SYS_CLOCK" 2>/dev/null || true)"
+    read_one_into _clk "$GPU_SYS_CLOCK" || true
 
     printf '{"available":%s,"has_oc":%s,"volt_offset_steps":%s,"oc_khz":%s,"oc_uv":%s,' \
         "$_avail" "$( [ -r "$GPU_DIR/oc_khz" ] && printf true || printf false )" \
@@ -450,35 +533,36 @@ emit_thermal_json() {
     _ttj_floor_avail="false"; _ttj_floor=""
     _gpu_ceil_avail="false"; _gpu_ceil=""
     _cpu_ceil_avail="false"; _cpu_ceil=""
-    _soc_temp="$(read_soc_temp_mc || true)"
+    emit_thermal_zones_and_soc
+    _soc_temp="$_soc_found"
     _ttj=""; _max_ttj=""; _min_ttj=""; _cpu_info=""; _gpu_info=""; _cpu_lim=""; _gpu_lim=""; _cpu_temp=""; _tpcb=""
 
     if [ -r "$THERM_MOD_DIR/ttj_floor_mc" ]; then
         _ttj_floor_avail="true"
-        _ttj_floor="$(read_one "$THERM_MOD_DIR/ttj_floor_mc" 2>/dev/null || true)"
+        read_one_into _ttj_floor "$THERM_MOD_DIR/ttj_floor_mc" || true
     fi
     if [ -r "$GPU_DIR/thermal_ceiling_mc" ]; then
         _gpu_ceil_avail="true"
-        _gpu_ceil="$(read_one "$GPU_DIR/thermal_ceiling_mc" 2>/dev/null || true)"
+        read_one_into _gpu_ceil "$GPU_DIR/thermal_ceiling_mc" || true
     fi
     if [ -r "$CPULIMIT_DIR/thermal_ceiling_mc" ]; then
         _cpu_ceil_avail="true"
-        _cpu_ceil="$(read_one "$CPULIMIT_DIR/thermal_ceiling_mc" 2>/dev/null || true)"
+        read_one_into _cpu_ceil "$CPULIMIT_DIR/thermal_ceiling_mc" || true
     fi
-    [ -r "$THERM_SYS_DIR/ttj" ] && _ttj="$(read_one "$THERM_SYS_DIR/ttj" 2>/dev/null || true)"
-    [ -r "$THERM_SYS_DIR/max_ttj" ] && _max_ttj="$(read_one "$THERM_SYS_DIR/max_ttj" 2>/dev/null || true)"
-    [ -r "$THERM_SYS_DIR/min_ttj" ] && _min_ttj="$(read_one "$THERM_SYS_DIR/min_ttj" 2>/dev/null || true)"
-    [ -r "$THERM_SYS_DIR/cpu_info" ] && _cpu_info="$(read_one "$THERM_SYS_DIR/cpu_info" 2>/dev/null || true)"
-    [ -r "$THERM_SYS_DIR/gpu_info" ] && _gpu_info="$(read_one "$THERM_SYS_DIR/gpu_info" 2>/dev/null || true)"
-    [ -r "$THERM_SYS_DIR/is_cpu_limit" ] && _cpu_lim="$(read_one "$THERM_SYS_DIR/is_cpu_limit" 2>/dev/null || true)"
-    [ -r "$THERM_SYS_DIR/is_gpu_limit" ] && _gpu_lim="$(read_one "$THERM_SYS_DIR/is_gpu_limit" 2>/dev/null || true)"
-    [ -r "$THERM_SYS_DIR/cpu_temp" ] && _cpu_temp="$(read_one "$THERM_SYS_DIR/cpu_temp" 2>/dev/null || true)"
-    [ -r "$THERM_SYS_DIR/target_tpcb" ] && _tpcb="$(read_one "$THERM_SYS_DIR/target_tpcb" 2>/dev/null || true)"
+    read_one_into _ttj "$THERM_SYS_DIR/ttj" || true
+    read_one_into _max_ttj "$THERM_SYS_DIR/max_ttj" || true
+    read_one_into _min_ttj "$THERM_SYS_DIR/min_ttj" || true
+    read_one_into _cpu_info "$THERM_SYS_DIR/cpu_info" || true
+    read_one_into _gpu_info "$THERM_SYS_DIR/gpu_info" || true
+    read_one_into _cpu_lim "$THERM_SYS_DIR/is_cpu_limit" || true
+    read_one_into _gpu_lim "$THERM_SYS_DIR/is_gpu_limit" || true
+    read_one_into _cpu_temp "$THERM_SYS_DIR/cpu_temp" || true
+    read_one_into _tpcb "$THERM_SYS_DIR/target_tpcb" || true
 
     _d_run="false"; _d_pid=""; _d_state=""
     if daemon_running; then
         _d_run="true"
-        _d_pid="$(read_one "$DAEMON_PID_FILE" 2>/dev/null || true)"
+        read_one_into _d_pid "$DAEMON_PID_FILE" || true
     fi
     [ -r "$DAEMON_STATE_FILE" ] && _d_state="$(read_raw "$DAEMON_STATE_FILE" 2>/dev/null || true)"
     _d_en="$(cfg_get thermal_maintain_enabled)"
@@ -499,22 +583,20 @@ emit_thermal_json() {
     printf '"maintain":{"enabled":%s,"running":%s,"pid":%s,"interval":%s,"safety_cutoff_mc":%s,"state":%s},' \
         "$( [ "$_d_en" = "1" ] && printf true || printf false )" \
         "$_d_run" "$(json_str "$_d_pid")" "$(json_str "$_d_int")" "$(json_str "$_d_cut")" "$(json_str "$_d_state")"
-    printf '"zones":'
-    emit_thermal_zones_json
-    printf '}'
+    printf '"zones":%s}' "$_zones_json"
 }
 
 emit_network_json() {
-    _cc="$(read_one "$NET_IPV4_DIR/tcp_congestion_control" 2>/dev/null || true)"
-    _avail_cc="$(read_one "$NET_IPV4_DIR/tcp_available_congestion_control" 2>/dev/null || true)"
-    _qdisc="$(read_one "$NET_CORE_DIR/default_qdisc" 2>/dev/null || true)"
-    _tfo="$(read_one "$NET_IPV4_DIR/tcp_fastopen" 2>/dev/null || true)"
-    _ecn="$(read_one "$NET_IPV4_DIR/tcp_ecn" 2>/dev/null || true)"
-    _mtu="$(read_one "$NET_IPV4_DIR/tcp_mtu_probing" 2>/dev/null || true)"
-    _ss="$(read_one "$NET_IPV4_DIR/tcp_slow_start_after_idle" 2>/dev/null || true)"
-    _tw="$(read_one "$NET_IPV4_DIR/tcp_tw_reuse" 2>/dev/null || true)"
-    _rmem="$(read_one "$NET_IPV4_DIR/tcp_rmem" 2>/dev/null || true)"
-    _wmem="$(read_one "$NET_IPV4_DIR/tcp_wmem" 2>/dev/null || true)"
+    read_one_into _cc "$NET_IPV4_DIR/tcp_congestion_control" || true
+    read_one_into _avail_cc "$NET_IPV4_DIR/tcp_available_congestion_control" || true
+    read_one_into _qdisc "$NET_CORE_DIR/default_qdisc" || true
+    read_one_into _tfo "$NET_IPV4_DIR/tcp_fastopen" || true
+    read_one_into _ecn "$NET_IPV4_DIR/tcp_ecn" || true
+    read_one_into _mtu "$NET_IPV4_DIR/tcp_mtu_probing" || true
+    read_one_into _ss "$NET_IPV4_DIR/tcp_slow_start_after_idle" || true
+    read_one_into _tw "$NET_IPV4_DIR/tcp_tw_reuse" || true
+    read_one_into _rmem "$NET_IPV4_DIR/tcp_rmem" || true
+    read_one_into _wmem "$NET_IPV4_DIR/tcp_wmem" || true
     printf '{"tcp_congestion":%s,"tcp_available":%s,"default_qdisc":%s,' \
         "$(json_str "$_cc")" "$(json_str "$_avail_cc")" "$(json_str "$_qdisc")"
     printf '"tcp_fastopen":%s,"tcp_ecn":%s,"tcp_mtu_probing":%s,' \
@@ -524,19 +606,17 @@ emit_network_json() {
 }
 
 emit_vm_json() {
-    _sw="$(read_one "$VM_DIR/swappiness" 2>/dev/null || true)"
-    _pc="$(read_one "$VM_DIR/page-cluster" 2>/dev/null || true)"
-    _db="$(read_one "$VM_DIR/dirty_background_ratio" 2>/dev/null || true)"
-    _dr="$(read_one "$VM_DIR/dirty_ratio" 2>/dev/null || true)"
-    _vc="$(read_one "$VM_DIR/vfs_cache_pressure" 2>/dev/null || true)"
+    read_one_into _sw "$VM_DIR/swappiness" || true
+    read_one_into _pc "$VM_DIR/page-cluster" || true
+    read_one_into _db "$VM_DIR/dirty_background_ratio" || true
+    read_one_into _dr "$VM_DIR/dirty_ratio" || true
+    read_one_into _vc "$VM_DIR/vfs_cache_pressure" || true
     _mt=""; _ma=""; _st=""; _sf=""; _zcomp=""
     if [ -r "$MEMINFO_FILE" ]; then
-        _mt="$(awk '/^MemTotal:/ {print $2; exit}' "$MEMINFO_FILE" 2>/dev/null)"
-        _ma="$(awk '/^MemAvailable:/ {print $2; exit}' "$MEMINFO_FILE" 2>/dev/null)"
-        _st="$(awk '/^SwapTotal:/ {print $2; exit}' "$MEMINFO_FILE" 2>/dev/null)"
-        _sf="$(awk '/^SwapFree:/ {print $2; exit}' "$MEMINFO_FILE" 2>/dev/null)"
+        set -- $(awk '/^MemTotal:/{mt=$2} /^MemAvailable:/{ma=$2} /^SwapTotal:/{st=$2} /^SwapFree:/{sf=$2} END{printf "%s %s %s %s", mt+0, ma+0, st+0, sf+0}' "$MEMINFO_FILE" 2>/dev/null)
+        _mt="${1:-}"; _ma="${2:-}"; _st="${3:-}"; _sf="${4:-}"
     fi
-    [ -r "$ZRAM_DIR/comp_algorithm" ] && _zcomp="$(read_one "$ZRAM_DIR/comp_algorithm" 2>/dev/null || true)"
+    read_one_into _zcomp "$ZRAM_DIR/comp_algorithm" || true
     printf '{"swappiness":%s,"page_cluster":%s,"dirty_background_ratio":%s,"dirty_ratio":%s,"vfs_cache_pressure":%s,' \
         "$(json_str "$_sw")" "$(json_str "$_pc")" "$(json_str "$_db")" "$(json_str "$_dr")" "$(json_str "$_vc")"
     printf '"defaults":{"swappiness":%d,"page_cluster":%d,"dirty_background_ratio":%d,"dirty_ratio":%d},' \
@@ -561,35 +641,39 @@ emit_battery_json() {
         printf '{"available":false}'
         return
     fi
-    _cap="$(read_one "$BATTERY_DIR/capacity" 2>/dev/null || true)"
-    _tmp="$(read_one "$BATTERY_DIR/temp" 2>/dev/null || true)"
-    _vlt="$(read_one "$BATTERY_DIR/voltage_now" 2>/dev/null || true)"
-    _cur="$(read_one "$BATTERY_DIR/current_now" 2>/dev/null || true)"
-    _sts="$(read_one "$BATTERY_DIR/status" 2>/dev/null || true)"
-    _hlt="$(read_one "$BATTERY_DIR/health" 2>/dev/null || true)"
-    _cyc="$(read_one "$BATTERY_DIR/cycle_count" 2>/dev/null || true)"
+    read_one_into _cap "$BATTERY_DIR/capacity" || true
+    read_one_into _tmp "$BATTERY_DIR/temp" || true
+    read_one_into _vlt "$BATTERY_DIR/voltage_now" || true
+    read_one_into _cur "$BATTERY_DIR/current_now" || true
+    read_one_into _sts "$BATTERY_DIR/status" || true
+    read_one_into _hlt "$BATTERY_DIR/health" || true
+    read_one_into _cyc "$BATTERY_DIR/cycle_count" || true
     printf '{"available":true,"capacity":%s,"temp_dc":%s,"voltage_uv":%s,"current_ua":%s,"status":%s,"health":%s,"cycle_count":%s}' \
         "$(json_str "$_cap")" "$(json_str "$_tmp")" "$(json_str "$_vlt")" "$(json_str "$_cur")" \
         "$(json_str "$_sts")" "$(json_str "$_hlt")" "$(json_str "$_cyc")"
 }
 
 emit_cpufreq_json() {
-    _load="$(read_one "$LOADAVG_FILE" 2>/dev/null | awk '{print $1, $2, $3}' || true)"
+    _load=""
+    if read_one_into _lraw "$LOADAVG_FILE"; then
+        set -- $_lraw
+        _load="${1:-} ${2:-} ${3:-}"
+    fi
     printf '{"loadavg":%s,"policies":[' "$(json_str "$_load")"
     _first=1
     if [ -d "$CPUFREQ_DIR" ]; then
         for _p in "$CPUFREQ_DIR"/policy*; do
             [ -d "$_p" ] || continue
-            _pname="$(basename "$_p")"
+            _pname="${_p##*/}"
             _pid="${_pname#policy}"
             is_uint "$_pid" || continue
-            _cur="$(read_one "$_p/scaling_cur_freq" 2>/dev/null || true)"
-            _min="$(read_one "$_p/scaling_min_freq" 2>/dev/null || true)"
-            _max="$(read_one "$_p/scaling_max_freq" 2>/dev/null || true)"
-            _cmax="$(read_one "$_p/cpuinfo_max_freq" 2>/dev/null || true)"
-            _gov="$(read_one "$_p/scaling_governor" 2>/dev/null || true)"
-            _agov="$(read_one "$_p/scaling_available_governors" 2>/dev/null || true)"
-            _cpus="$(read_one "$_p/related_cpus" 2>/dev/null || true)"
+            read_one_into _cur "$_p/scaling_cur_freq" || true
+            read_one_into _min "$_p/scaling_min_freq" || true
+            read_one_into _max "$_p/scaling_max_freq" || true
+            read_one_into _cmax "$_p/cpuinfo_max_freq" || true
+            read_one_into _gov "$_p/scaling_governor" || true
+            read_one_into _agov "$_p/scaling_available_governors" || true
+            read_one_into _cpus "$_p/related_cpus" || true
             [ $_first -eq 1 ] || printf ','
             _first=0
             printf '{"id":%d,"name":%s,"cpus":%s,"cur_khz":%s,"min_khz":%s,"max_khz":%s,"hw_max_khz":%s,"governor":%s,"available_governors":%s}' \
@@ -607,49 +691,49 @@ emit_storage_json() {
         printf '{"available":false}'
         return
     fi
-    _sched_raw="$(read_one "$BLOCK_DIR/$_dev/queue/scheduler" 2>/dev/null || true)"
-    _ra="$(read_one "$BLOCK_DIR/$_dev/queue/read_ahead_kb" 2>/dev/null || true)"
-    _cur_sched="$(printf '%s' "$_sched_raw" | awk '{ for (i=1;i<=NF;i++) if ($i ~ /^\[.*\]$/) { gsub(/[\[\]]/,"",$i); print $i; exit } }')"
-    _avail_sched="$(printf '%s' "$_sched_raw" | tr -d '[]')"
+    read_one_into _sched_raw "$BLOCK_DIR/$_dev/queue/scheduler" || true
+    read_one_into _ra "$BLOCK_DIR/$_dev/queue/read_ahead_kb" || true
+    _cur_sched=""
+    _avail_sched=""
+    for _tok in $_sched_raw; do
+        case "$_tok" in
+            \[*\])
+                _clean="${_tok#\[}"; _clean="${_clean%\]}"
+                _cur_sched="$_clean"
+                ;;
+            *) _clean="$_tok" ;;
+        esac
+        if [ -z "$_avail_sched" ]; then
+            _avail_sched="$_clean"
+        else
+            _avail_sched="${_avail_sched} ${_clean}"
+        fi
+    done
     printf '{"available":true,"device":%s,"scheduler":%s,"available_schedulers":%s,"read_ahead_kb":%s}' \
         "$(json_str "$_dev")" "$(json_str "$_cur_sched")" "$(json_str "$_avail_sched")" "$(json_str "$_ra")"
 }
 
 emit_config_json() {
+    [ "$_CFG_CACHE_LOADED" -eq 1 ] || load_cfg_cache
     _safe="$(cfg_get apply_safe_on_boot)"
     _oc="$(cfg_get apply_oc_on_boot)"
-    _guard="$(read_one "$BOOT_GUARD_FILE" 2>/dev/null || printf '0')"
+    read_one_into _guard "$BOOT_GUARD_FILE" || _guard="0"
     _notice="$(read_raw "$BOOT_NOTICE_FILE" 2>/dev/null || true)"
     is_uint "$_guard" || _guard="0"
-    printf '{"apply_safe_on_boot":%s,"apply_oc_on_boot":%s,"boot_guard_count":%d,"boot_notice":%s,' \
+    printf '{"apply_safe_on_boot":%s,"apply_oc_on_boot":%s,"boot_guard_count":%d,"boot_notice":%s,"saved":{%s}}' \
         "$( [ "$_safe" = "1" ] && printf true || printf false )" \
         "$( [ "$_oc" = "1" ] && printf true || printf false )" \
-        "$_guard" "$(json_str "$_notice")"
-    printf '"saved":{'
-    _first=1
-    if [ -f "$CONFIG_FILE" ]; then
-        while IFS= read -r _line || [ -n "$_line" ]; do
-            case "$_line" in
-                ''|'#'*) continue ;;
-                *=*)
-                    _k="${_line%%=*}"
-                    _v="${_line#*=}"
-                    _v="$(printf '%s' "$_v" | tr -d '\r')"
-                    [ $_first -eq 1 ] || printf ','
-                    _first=0
-                    printf '%s:%s' "$(json_str "$_k")" "$(json_str "$_v")"
-                    ;;
-            esac
-        done < "$CONFIG_FILE"
-    fi
-    printf '}}'
+        "$_guard" "$(json_str "$_notice")" "$_cfg_saved_json"
 }
 
 cmd_status() {
     ensure_config_dir >/dev/null 2>&1 || true
-    _kern="$(uname -r 2>/dev/null || true)"
+    load_cfg_cache
+    _kern=""
     if [ -n "$SYS_ROOT" ] && [ -r "${SYS_ROOT}/uname_r" ]; then
-        _kern="$(read_one "${SYS_ROOT}/uname_r")"
+        read_one_into _kern "${SYS_ROOT}/uname_r" || true
+    else
+        _kern="$(uname -r 2>/dev/null || true)"
     fi
     _is_helios="false"
     case "$_kern" in
@@ -660,13 +744,14 @@ cmd_status() {
     _android="$(read_prop ro.build.version.release)"
     _selinux=""
     if [ -n "$SYS_ROOT" ] && [ -r "${SYS_ROOT}/selinux" ]; then
-        _selinux="$(read_one "${SYS_ROOT}/selinux")"
+        read_one_into _selinux "${SYS_ROOT}/selinux" || true
     elif command -v getenforce >/dev/null 2>&1; then
         _selinux="$(getenforce 2>/dev/null || true)"
     fi
     _uptime=""
-    if [ -r "${SYS_ROOT}/proc/uptime" ]; then
-        _uptime="$(awk '{print int($1)}' "${SYS_ROOT}/proc/uptime" 2>/dev/null || true)"
+    if read_one_into _uraw "${SYS_ROOT}/proc/uptime"; then
+        _uptime="${_uraw%% *}"
+        _uptime="${_uptime%%.*}"
     fi
 
     printf '{"ok":true,"mock":%s,' "$( [ -n "$SYS_ROOT" ] && printf true || printf false )"
@@ -1487,6 +1572,43 @@ cmd_summary() {
     printf 'Boot Guard   : %s / 2\n' "$(read_one "$BOOT_GUARD_FILE" 2>/dev/null || printf '0')"
 }
 
+cmd_apply_preset() {
+    _preset="$1"
+    case "$_preset" in
+        stock)
+            cmd_reset_all_stock
+            return $?
+            ;;
+        cool)
+            cmd_set_thermal ttj_floor_mc 75000 >/dev/null 2>&1 || true
+            cmd_set_thermal gpu_ceiling_mc 75000 >/dev/null 2>&1 || true
+            cmd_set_net tcp_congestion bbr >/dev/null 2>&1 || true
+            cmd_set_net default_qdisc fq >/dev/null 2>&1 || true
+            write_json_result true "preset" "cool" "cool" 0 "Applied Cool preset (75 °C, BBR/fq)."
+            ;;
+        helios)
+            cmd_set_thermal ttj_floor_mc 85000 >/dev/null 2>&1 || true
+            cmd_set_thermal gpu_ceiling_mc 85000 >/dev/null 2>&1 || true
+            cmd_set_net tcp_congestion bbr >/dev/null 2>&1 || true
+            cmd_set_net default_qdisc fq >/dev/null 2>&1 || true
+            cmd_restore_vm_defaults >/dev/null 2>&1 || true
+            write_json_result true "preset" "helios" "helios" 0 "Applied Helios preset (85 °C, BBR/fq, 4GB VM)."
+            ;;
+        perf)
+            cmd_set_thermal ttj_floor_mc 90000 >/dev/null 2>&1 || true
+            cmd_set_thermal gpu_ceiling_mc 90000 >/dev/null 2>&1 || true
+            cmd_set_governor 0 performance >/dev/null 2>&1 || true
+            cmd_set_governor 6 performance >/dev/null 2>&1 || true
+            cmd_set_net tcp_congestion bbr >/dev/null 2>&1 || true
+            write_json_result true "preset" "perf" "perf" 0 "Applied Bench preset (90 °C, performance gov, BBR)."
+            ;;
+        *)
+            write_json_result false "preset" "$_preset" "" 22 "Unknown preset (stock|cool|helios|perf)."
+            return 1
+            ;;
+    esac
+}
+
 # --- Main dispatcher ---
 _cmd="${1:-status}"
 shift 2>/dev/null || true
@@ -1494,6 +1616,7 @@ shift 2>/dev/null || true
 case "$_cmd" in
     status)             cmd_status ;;
     summary)            cmd_summary ;;
+    apply-preset)       cmd_apply_preset "$@" ;;
     set-cpu-oc)         cmd_set_cpu_oc "$@" ;;
     set-eem)            cmd_set_eem "$@" ;;
     set-gpu)            cmd_set_gpu "$@" ;;

@@ -557,6 +557,25 @@
         sim.ttjFloorMc = 0; sim.gpuCeilMc = 0; sim.cpuCeilMc = 0;
         sim.maintainEnabled = false; sim.ocBoot = false;
         return { ok: true, message: 'All CPU/GPU/EEM/thermal nodes reset to stock (0).' };
+      case 'apply-preset':
+        if (a0 === 'stock') {
+          sim.littleKhz = 0; sim.bigKhz = 0; sim.littleUv = 0; sim.bigUv = 0;
+          sim.eemOffset = [0, 0, 0, 0]; sim.eemClamp = [0, 0, 0, 0];
+          sim.gpuSteps = 0; sim.gpuOcKhz = 0; sim.gpuOcUv = 0;
+          sim.ttjFloorMc = 0; sim.gpuCeilMc = 0; sim.cpuCeilMc = 0;
+          return { ok: true, message: 'Applied Stock preset.' };
+        } else if (a0 === 'cool') {
+          sim.ttjFloorMc = 75000; sim.gpuCeilMc = 75000; sim.tcpCong = 'bbr'; sim.qdisc = 'fq';
+          return { ok: true, message: 'Applied Cool preset (75 °C, BBR/fq).' };
+        } else if (a0 === 'helios') {
+          sim.ttjFloorMc = 85000; sim.gpuCeilMc = 85000; sim.tcpCong = 'bbr'; sim.qdisc = 'fq';
+          sim.swappiness = 100; sim.pageCluster = 0; sim.dirtyBg = 5; sim.dirtyRatio = 15;
+          return { ok: true, message: 'Applied Helios preset (85 °C, BBR/fq, 4GB VM).' };
+        } else if (a0 === 'perf') {
+          sim.ttjFloorMc = 90000; sim.gpuCeilMc = 90000; sim.gov0 = 'performance'; sim.gov6 = 'performance'; sim.tcpCong = 'bbr';
+          return { ok: true, message: 'Applied Bench preset (90 °C, performance gov, BBR).' };
+        }
+        return { ok: false, message: `Unknown preset: ${a0}` };
       case 'daemon-tick':
         sim.daemonLog.push(`[preview] Tick ok (ttj=${sim.ttjFloorMc}, gpu_ceil=${sim.gpuCeilMc})`);
         return { ok: true, message: 'Tick complete.' };

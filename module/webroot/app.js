@@ -28,8 +28,8 @@
     'kyber': 'Latency-target NVMe/flash'
   };
   const VISUAL_DEFAULTS = {
-    bgBlur: 18,
-    cardBlur: 18,
+    bgBlur: 14,
+    cardBlur: 0,
     dim: 52,
     particles: true,
     tilt: true,
@@ -50,8 +50,10 @@
     tab: 'overview',
     selectedBank: 0,
     tempHistory: [],
-    pollMs: 3000,
+    pollMs: 5000,
     pollTimer: null,
+    refreshInFlight: false,
+    cmdInFlight: false,
     gpuOppOpen: false,
     gpuLimOpen: false,
     dirtySliders: new Set(),
@@ -61,7 +63,7 @@
   /* ---------------- Visual Studio & Live Blur ---------------- */
   function loadVisual() {
     try {
-      state.visual = Object.assign({}, VISUAL_DEFAULTS, JSON.parse(localStorage.getItem('helios_visual') || '{}'));
+      state.visual = Object.assign({}, VISUAL_DEFAULTS, JSON.parse(localStorage.getItem('helios_visual_v2') || '{}'));
     } catch (_) {
       state.visual = Object.assign({}, VISUAL_DEFAULTS);
     }
@@ -69,7 +71,7 @@
   }
 
   function saveVisual() {
-    try { localStorage.setItem('helios_visual', JSON.stringify(state.visual)); } catch (_) {}
+    try { localStorage.setItem('helios_visual_v2', JSON.stringify(state.visual)); } catch (_) {}
     applyVisual();
   }
 
@@ -78,6 +80,7 @@
     r.setProperty('--bg-blur', `${state.visual.bgBlur}px`);
     r.setProperty('--card-blur', `${state.visual.cardBlur}px`);
     r.setProperty('--bg-brightness', (state.visual.dim / 100).toFixed(2));
+    document.documentElement.dataset.cardBlur = state.visual.cardBlur > 0 ? 'on' : 'off';
     const amb = $('ambientBg');
     if (amb) amb.classList.toggle('disabled', !state.visual.backdrop);
     const canvas = $('heroFxCanvas');
@@ -108,88 +111,97 @@
     if (!ctx) return;
     if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 
-    let W = 1, H = 1;
+    let W = 1, H = 1, lastTs = 0;
     const embers = [];
     const rain = [];
 
+    function makeSprite(hue) {
+      const c = document.createElement('canvas');
+      c.width = c.height = 32;
+      const gctx = c.getContext('2d');
+      const g = gctx.createRadialGradient(16, 16, 0, 16, 16, 16);
+      g.addColorStop(0, `hsla(${hue},96%,74%,1)`);
+      g.addColorStop(0.4, `hsla(${hue},92%,54%,0.42)`);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      gctx.fillStyle = g;
+      gctx.fillRect(0, 0, 32, 32);
+      return c;
+    }
+    const spriteCrimson = makeSprite(350);
+    const spriteAmber = makeSprite(32);
+
     function resize() {
       const rect = canvas.parentElement.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       W = Math.max(1, Math.floor(rect.width));
       H = Math.max(1, Math.floor(rect.height));
-      canvas.width = W * dpr;
-      canvas.height = H * dpr;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      canvas.width = W;
+      canvas.height = H;
     }
 
     function seed() {
       embers.length = 0;
       rain.length = 0;
-      for (let i = 0; i < 36; i++) {
+      for (let i = 0; i < 22; i++) {
         embers.push({
           x: Math.random() * W,
           y: Math.random() * H,
-          vx: (Math.random() - 0.3) * 0.5,
-          vy: -(0.35 + Math.random() * 1.0),
-          r: 1.0 + Math.random() * 2.2,
+          vx: (Math.random() - 0.3) * 0.65,
+          vy: -(0.5 + Math.random() * 1.25),
+          s: 10 + Math.random() * 14,
           a: 0.38 + Math.random() * 0.55,
-          hue: Math.random() > 0.35 ? 350 : 32,
+          sprite: Math.random() > 0.35 ? spriteCrimson : spriteAmber,
           ph: Math.random() * Math.PI * 2
         });
       }
-      for (let i = 0; i < 46; i++) {
+      for (let i = 0; i < 26; i++) {
         rain.push({
           x: Math.random() * W,
           y: Math.random() * H,
-          len: 10 + Math.random() * 20,
-          vy: 6 + Math.random() * 6.5,
-          vx: -1.1 - Math.random() * 0.55,
-          a: 0.08 + Math.random() * 0.14
+          len: 10 + Math.random() * 18,
+          vy: 8 + Math.random() * 7.5,
+          vx: -1.4 - Math.random() * 0.6
         });
       }
     }
 
-    function tick() {
+    function tick(ts) {
       requestAnimationFrame(tick);
       if (document.hidden || state.tab !== 'overview' || !state.visual.particles) return;
+      if (ts - lastTs < 33) return; // cap at ~30 FPS for mobile GPU headroom
+      lastTs = ts;
       ctx.clearRect(0, 0, W, H);
+
+      ctx.strokeStyle = 'rgba(216,230,255,0.12)';
       ctx.lineWidth = 1;
+      ctx.beginPath();
       for (let i = 0; i < rain.length; i++) {
         const d = rain[i];
         d.x += d.vx; d.y += d.vy;
         if (d.y > H + d.len) { d.y = -d.len; d.x = Math.random() * (W + 80); }
         if (d.x < -20) d.x = W + 10;
-        ctx.strokeStyle = `rgba(216,230,255,${d.a.toFixed(2)})`;
-        ctx.beginPath();
         ctx.moveTo(d.x, d.y);
-        ctx.lineTo(d.x + d.vx * 1.9, d.y + d.len);
-        ctx.stroke();
+        ctx.lineTo(d.x + d.vx * 1.8, d.y + d.len);
       }
+      ctx.stroke();
+
       for (let i = 0; i < embers.length; i++) {
         const e = embers[i];
-        e.ph += 0.032;
-        e.x += e.vx + Math.sin(e.ph) * 0.3;
+        e.ph += 0.05;
+        e.x += e.vx + Math.sin(e.ph) * 0.4;
         e.y += e.vy;
-        if (e.y < -12) { e.y = H + 8; e.x = Math.random() * W; }
-        if (e.x < -12) e.x = W + 8;
-        if (e.x > W + 12) e.x = -8;
-        const glow = 0.62 + 0.38 * Math.sin(e.ph * 1.4);
-        const alpha = (e.a * glow).toFixed(2);
-        const g = ctx.createRadialGradient(e.x, e.y, 0, e.x, e.y, e.r * 3.8);
-        g.addColorStop(0, `hsla(${e.hue},96%,72%,${alpha})`);
-        g.addColorStop(0.45, `hsla(${e.hue},92%,54%,${(alpha * 0.42).toFixed(2)})`);
-        g.addColorStop(1, 'rgba(0,0,0,0)');
-        ctx.fillStyle = g;
-        ctx.beginPath();
-        ctx.arc(e.x, e.y, e.r * 3.8, 0, Math.PI * 2);
-        ctx.fill();
+        if (e.y < -16) { e.y = H + 8; e.x = Math.random() * W; }
+        if (e.x < -16) e.x = W + 8;
+        if (e.x > W + 16) e.x = -8;
+        ctx.globalAlpha = e.a * (0.62 + 0.38 * Math.sin(e.ph * 1.4));
+        ctx.drawImage(e.sprite, e.x - e.s * 0.5, e.y - e.s * 0.5, e.s, e.s);
       }
+      ctx.globalAlpha = 1;
     }
 
     resize();
     seed();
     window.addEventListener('resize', resize);
-    tick();
+    requestAnimationFrame(tick);
   }
 
   /* ---------------- Interactive Tilt, Sheen, Parallax & Ripples ---------------- */
@@ -197,8 +209,9 @@
     const ambImg = $('ambientImg');
     const hero = $('heroBanner');
     const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const finePointer = window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
 
-    if (!reduced) {
+    if (!reduced && finePointer) {
       document.addEventListener('pointermove', (ev) => {
         if (!state.visual.tilt) return;
         const nx = (ev.clientX / Math.max(1, window.innerWidth)) - 0.5;
@@ -279,44 +292,36 @@
     const [title, sub] = TAB_TITLES[tab] || TAB_TITLES.overview;
     $('pageTitle').textContent = title;
     $('pageSub').textContent = state.status ? `${state.status.device.model} · ${state.status.device.kernel}` : sub;
+    if (state.status) renderActiveTab(state.status);
   }
 
   async function execAndRefresh(cmd, ...args) {
-    const res = await bridge.call(cmd, ...args);
-    if (res && res.ok) {
-      toast(res.message || `${cmd} applied`, 'ok');
-      state.dirtySliders.clear();
-      await refresh(true);
-    } else {
-      toast((res && res.message) || `Failed: ${cmd}`, 'err');
+    state.cmdInFlight = true;
+    try {
+      const res = await bridge.call(cmd, ...args);
+      if (res && res.ok) {
+        toast(res.message || `${cmd} applied`, 'ok');
+        state.dirtySliders.clear();
+        await refresh(true, true);
+      } else {
+        toast((res && res.message) || `Failed: ${cmd}`, 'err');
+      }
+      return res;
+    } finally {
+      state.cmdInFlight = false;
     }
-    return res;
   }
 
   async function applyHeroPreset(preset) {
     document.querySelectorAll('.hero-mode-btn').forEach((b) => b.classList.toggle('active-glow', b.dataset.preset === preset));
-    const ops = [];
-    if (preset === 'stock') {
-      ops.push(['reset-stock']);
-    } else if (preset === 'cool') {
-      ops.push(['set-thermal', 'ttj_floor_mc', '75000'], ['set-thermal', 'gpu_ceiling_mc', '75000'], ['set-net', 'tcp_congestion', 'bbr'], ['set-net', 'default_qdisc', 'fq']);
-    } else if (preset === 'helios') {
-      ops.push(['set-thermal', 'ttj_floor_mc', '85000'], ['set-thermal', 'gpu_ceiling_mc', '85000'], ['set-net', 'tcp_congestion', 'bbr'], ['set-net', 'default_qdisc', 'fq'], ['restore-vm']);
-    } else if (preset === 'perf') {
-      ops.push(['set-thermal', 'ttj_floor_mc', '90000'], ['set-thermal', 'gpu_ceiling_mc', '90000'], ['set-gov', '0', 'performance'], ['set-gov', '6', 'performance'], ['set-net', 'tcp_congestion', 'bbr']);
-    }
-    let okCount = 0;
-    for (const [cmd, ...args] of ops) {
-      const r = await bridge.call(cmd, ...args);
-      if (r && r.ok) okCount++;
-    }
-    toast(`Preset "${preset}" applied (${okCount}/${ops.length} steps)`, okCount ? 'ok' : 'err');
-    state.dirtySliders.clear();
-    await refresh(true);
+    await execAndRefresh('apply-preset', preset);
   }
 
   /* ---------------- Polling & Render ---------------- */
-  async function refresh(silent = false) {
+  async function refresh(silent = false, force = false) {
+    if (state.refreshInFlight && !force) return;
+    if (silent && !force && state.cmdInFlight) return;
+    state.refreshInFlight = true;
     const btn = $('btnRefresh');
     if (!silent) btn.classList.add('spinning');
     try {
@@ -331,23 +336,29 @@
         state.tempHistory.push(socC);
         if (state.tempHistory.length > 36) state.tempHistory.shift();
       }
-      renderAll(s);
+      renderHeaderAndBanners(s);
+      renderActiveTab(s);
     } catch (e) {
       if (!silent) toast(`Telemetry error: ${e.message || e}`, 'err');
     } finally {
+      state.refreshInFlight = false;
       if (!silent) setTimeout(() => btn.classList.remove('spinning'), 220);
     }
   }
 
+  function renderActiveTab(s) {
+    if (state.tab === 'overview') renderOverview(s);
+    else if (state.tab === 'cpu') renderCpu(s);
+    else if (state.tab === 'eem') renderEem(s);
+    else if (state.tab === 'gpu') renderGpu(s);
+    else if (state.tab === 'thermal') renderThermal(s);
+    else if (state.tab === 'network') renderNetwork(s);
+    else if (state.tab === 'settings') renderSettings(s);
+  }
+
   function renderAll(s) {
     renderHeaderAndBanners(s);
-    renderOverview(s);
-    renderCpu(s);
-    renderEem(s);
-    renderGpu(s);
-    renderThermal(s);
-    renderNetwork(s);
-    renderSettings(s);
+    renderActiveTab(s);
   }
 
   function renderHeaderAndBanners(s) {
@@ -956,8 +967,17 @@
   }
 
   function restartPolling() {
-    if (state.pollTimer) clearInterval(state.pollTimer);
-    state.pollTimer = state.pollMs > 0 ? setInterval(() => { if (!document.hidden) refresh(true); }, state.pollMs) : null;
+    if (state.pollTimer) { clearTimeout(state.pollTimer); state.pollTimer = null; }
+    if (state.pollMs <= 0) return;
+    const schedule = () => {
+      state.pollTimer = setTimeout(async () => {
+        if (!document.hidden && !state.cmdInFlight && !state.refreshInFlight) {
+          await refresh(true);
+        }
+        if (state.pollMs > 0) schedule();
+      }, state.pollMs);
+    };
+    schedule();
   }
 
   /* ---------------- Boot ---------------- */
@@ -970,6 +990,5 @@
   initInteractions();
   initHeroFX();
   switchTab('overview');
-  refresh(false);
-  restartPolling();
+  refresh(false).finally(() => restartPolling());
 })();

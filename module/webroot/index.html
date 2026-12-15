@@ -829,12 +829,12 @@
             <div class="grid-2">
               <div>
                 <div class="control-group">
-                  <div class="control-label"><span>Backdrop Artwork Blur</span><strong id="fxBgBlurVal" class="mono text-amber">18 px</strong></div>
-                  <input type="range" id="fxBgBlurSlider" min="0" max="44" step="1" value="18">
+                  <div class="control-label"><span>Backdrop Artwork Blur</span><strong id="fxBgBlurVal" class="mono text-amber">14 px</strong></div>
+                  <input type="range" id="fxBgBlurSlider" min="0" max="44" step="1" value="14">
                 </div>
                 <div class="control-group">
-                  <div class="control-label"><span>Card Glass Blur (<code>backdrop-filter</code>)</span><strong id="fxCardBlurVal" class="mono text-cyan">18 px</strong></div>
-                  <input type="range" id="fxCardBlurSlider" min="0" max="32" step="1" value="18">
+                  <div class="control-label"><span>Card Glass Blur (<code>backdrop-filter</code>)</span><strong id="fxCardBlurVal" class="mono text-cyan">0 px</strong></div>
+                  <input type="range" id="fxCardBlurSlider" min="0" max="32" step="1" value="0">
                 </div>
                 <div class="control-group">
                   <div class="control-label"><span>Backdrop Brightness</span><strong id="fxDimVal" class="mono">52%</strong></div>
@@ -894,8 +894,8 @@
                 <select id="pollIntervalSelect" class="select-input">
                   <option value="0">Manual only</option>
                   <option value="2000">Every 2 seconds</option>
-                  <option value="3000" selected>Every 3 seconds</option>
-                  <option value="5000">Every 5 seconds</option>
+                  <option value="3000">Every 3 seconds</option>
+                  <option value="5000" selected>Every 5 seconds (recommended)</option>
                 </select>
               </div>
               <div class="control-group">
