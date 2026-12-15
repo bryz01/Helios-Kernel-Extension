@@ -418,10 +418,24 @@ run_ctl set-vm vfs_cache_pressure 50 >/dev/null
 
 assert_json_ok "set-config-batch" "$(run_ctl set-config-batch thermal_maintain_interval=30 thermal_safety_cutoff_mc=95000)" "True"
 RR_JSON="$(run_ctl run-refresh overview set-net tcp_congestion bbr)"
-if printf '%s' "$RR_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['result']['ok'] is True and d['status']['ok'] is True and d['status']['scope']=='overview' and d['status']['eem']['cur_volt_raw']=='' and d['status']['network']['tcp_congestion']=='bbr' and d['status']['config']['saved']['thermal_maintain_interval']=='30'" 2>/dev/null; then
-    ok "run-refresh executes command + returns scoped status in 1 call"
+if printf '%s' "$RR_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['result']['ok'] is True and d['status']['ok'] is True and d['status']['scope']=='overview' and d['status']['eem']['cur_volt_raw']=='' and d['status']['network']['tcp_congestion']=='bbr' and d['status']['config']['saved']['thermal_maintain_interval']=='30' and isinstance(d['cmd_ms'], int) and isinstance(d['status']['timings_ms']['total'], int)" 2>/dev/null; then
+    ok "run-refresh executes command + returns scoped status + timings_ms in 1 call"
 else
     fail "run-refresh returned invalid payload: $RR_JSON"
+fi
+
+EEM_FAST_JSON="$(run_ctl status eem_fast)"
+if printf '%s' "$EEM_FAST_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and d['scope']=='eem_fast' and d['eem']['cur_volt_raw']=='' and len(d['eem']['offset_raw'])>0 and d['thermal'] is None and d['battery'] is None and isinstance(d['timings_ms']['total'], int)" 2>/dev/null; then
+    ok "status eem_fast skips MCUPM eem_cur_volt, thermal_zones & battery"
+else
+    fail "status eem_fast failed: $EEM_FAST_JSON"
+fi
+
+BENCH_JSON="$(run_ctl bench)"
+if printf '%s' "$BENCH_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and 'Helios Latency Profile' in d['report'] and 'thermal_zones' in d['report'] and 'skipped' in d['report']" 2>/dev/null; then
+    ok "bench emits per-subsystem latency profile"
+else
+    fail "bench failed: $BENCH_JSON"
 fi
 
 

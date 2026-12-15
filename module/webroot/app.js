@@ -273,16 +273,51 @@
     }, 3200);
   }
 
+  function scopeForTab(tab) {
+    if (tab === 'eem') return 'eem_fast';
+    if (tab === 'cpu' || tab === 'gpu' || tab === 'thermal' || tab === 'network' || tab === 'settings') return tab;
+    return 'overview';
+  }
+
+  function mergeStatus(prev, next) {
+    if (!prev || !prev.ok) return next;
+    const merged = Object.assign({}, prev, next);
+    if (!next.thermal && prev.thermal) merged.thermal = prev.thermal;
+    if (!next.battery && prev.battery) merged.battery = prev.battery;
+    if (!next.storage && prev.storage) merged.storage = prev.storage;
+    if (!next.network && prev.network) merged.network = prev.network;
+    if (!next.vm && prev.vm) merged.vm = prev.vm;
+    if (next.eem && prev.eem) {
+      merged.eem = Object.assign({}, prev.eem, next.eem);
+      if (!next.eem.cur_volt_raw && prev.eem.cur_volt_raw) merged.eem.cur_volt_raw = prev.eem.cur_volt_raw;
+      if (!next.eem.offset_raw && prev.eem.offset_raw) merged.eem.offset_raw = prev.eem.offset_raw;
+      if (!next.eem.clamp_raw && prev.eem.clamp_raw) merged.eem.clamp_raw = prev.eem.clamp_raw;
+    }
+    if (next.gpu && prev.gpu) {
+      merged.gpu = Object.assign({}, prev.gpu, next.gpu);
+      if (!next.gpu.opp_table_raw && prev.gpu.opp_table_raw) merged.gpu.opp_table_raw = prev.gpu.opp_table_raw;
+      if (!next.gpu.limit_table_raw && prev.gpu.limit_table_raw) merged.gpu.limit_table_raw = prev.gpu.limit_table_raw;
+      if (!next.gpu.gpufreq_status_raw && prev.gpu.gpufreq_status_raw) merged.gpu.gpufreq_status_raw = prev.gpu.gpufreq_status_raw;
+    }
+    if (next.cpu_oc && prev.cpu_oc) {
+      merged.cpu_oc = Object.assign({}, prev.cpu_oc, next.cpu_oc);
+      if (!next.cpu_oc.status_raw && prev.cpu_oc.status_raw) merged.cpu_oc.status_raw = prev.cpu_oc.status_raw;
+      if (!next.cpu_oc.log_raw && prev.cpu_oc.log_raw) merged.cpu_oc.log_raw = prev.cpu_oc.log_raw;
+    }
+    return merged;
+  }
+
   function applyStatus(s, scope) {
-    state.status = s;
+    state.status = mergeStatus(state.status, s);
     if (scope) state.lastScopeFetched[scope] = Date.now();
-    const socC = Number(s.thermal.soc_max_mc) / 1000;
-    if (socC > 0) {
+    const eff = state.status;
+    const socC = eff.thermal ? Number(eff.thermal.soc_max_mc) / 1000 : 0;
+    if (s.thermal && socC > 0) {
       state.tempHistory.push(socC);
       if (state.tempHistory.length > 36) state.tempHistory.shift();
     }
-    renderHeaderAndBanners(s);
-    renderActiveTab(s);
+    renderHeaderAndBanners(eff);
+    renderActiveTab(eff);
   }
 
   function tempColor(c) {
@@ -307,10 +342,11 @@
     $('pageTitle').textContent = title;
     $('pageSub').textContent = state.status ? `${state.status.device.model} · ${state.status.device.kernel}` : sub;
     if (state.status) renderActiveTab(state.status);
-    // Lazily fetch heavy/IPI-backed tab data once when switching into cpu/eem/gpu
-    if (tab === 'eem' || tab === 'gpu' || tab === 'cpu') {
-      const age = Date.now() - (state.lastScopeFetched[tab] || 0);
-      if (age > 6000) refresh(true, false, tab);
+    // Lazily fetch cached RAM-only scope when switching tabs (NEVER auto-triggers MCUPM IPI!)
+    const sc = scopeForTab(tab);
+    if (sc === 'eem_fast' || sc === 'gpu' || sc === 'cpu') {
+      const age = Date.now() - (state.lastScopeFetched[sc] || 0);
+      if (age > 6000) refresh(true, false, sc);
     }
   }
 
@@ -321,9 +357,14 @@
     btn.classList.add('spinning');
     const activeEl = document.activeElement;
     const targetBtn = activeEl && activeEl.tagName === 'BUTTON' && activeEl.id !== 'btnRefresh' ? activeEl : null;
-    if (targetBtn) targetBtn.classList.add('is-applying');
+    const prevBtnText = targetBtn ? targetBtn.textContent : '';
+    if (targetBtn) {
+      targetBtn.classList.add('is-applying');
+      if (targetBtn.id && targetBtn.id.startsWith('btnApply')) targetBtn.textContent = 'Applying…';
+    }
     try {
-      const scope = state.tab || 'overview';
+      // CRITICAL: on EEM tab use eem_fast so Apply Offset/Clamp does NOT add a 2nd 2000ms MCUPM IPI read!
+      const scope = scopeForTab(state.tab);
       const { result: res, status } = await bridge.callWithStatus(scope, cmd, ...args);
       if (res && res.ok) {
         toast(res.message || `${cmd} applied`, 'ok');
@@ -340,7 +381,10 @@
     } finally {
       state.cmdInFlight = false;
       state.lastUserActionTs = Date.now();
-      if (targetBtn) targetBtn.classList.remove('is-applying');
+      if (targetBtn) {
+        targetBtn.classList.remove('is-applying');
+        if (targetBtn.id && targetBtn.id.startsWith('btnApply')) targetBtn.textContent = prevBtnText;
+      }
       setTimeout(() => btn.classList.remove('spinning'), 160);
     }
   }
@@ -355,7 +399,7 @@
     if (state.refreshInFlight && !force) return;
     if (silent && !force && (state.cmdInFlight || (Date.now() - state.lastUserActionTs < 2500))) return;
     state.refreshInFlight = true;
-    const scope = scopeOverride || state.tab || 'overview';
+    const scope = scopeOverride || scopeForTab(state.tab);
     const btn = $('btnRefresh');
     if (!silent) btn.classList.add('spinning');
     try {
@@ -392,9 +436,15 @@
     const live = bridge.isRootLive();
     $('previewBanner').classList.toggle('hidden', live);
     const badge = $('modeBadge');
-    const ms = bridge.getLastExecMs ? bridge.getLastExecMs() : 0;
-    const msTag = ms > 0 ? ` · ${ms}ms` : '';
-    badge.className = `pill ${live ? 'pill-emerald' : 'pill-amber'}`;
+    const info = bridge.getLastExecInfo ? bridge.getLastExecInfo() : { totalMs: 0, scriptMs: 0, cmdMs: 0 };
+    const msTag = info.totalMs > 0
+      ? (info.scriptMs > 0 ? ` · ${info.totalMs}ms (sh ${info.scriptMs}ms)` : ` · ${info.totalMs}ms`)
+      : '';
+    badge.className = `pill ${live ? (info.totalMs >= 1500 ? 'pill-amber' : 'pill-emerald') : 'pill-amber'}`;
+    badge.title = info.timings
+      ? `Tap to run latency profile · cmd ${info.cmdMs || 0}ms, dev ${info.timings.dev}ms, cpu ${info.timings.cpu_oc}ms, eem ${info.timings.eem}ms, gpu ${info.timings.gpu}ms, therm ${info.timings.thermal}ms, batt ${info.timings.battery}ms`
+      : 'Tap to run latency profile';
+    badge.style.cursor = 'pointer';
     badge.innerHTML = `<i class="live-dot"></i>${live ? 'Live Root' : 'Preview'}${msTag}`;
     $('pageSub').textContent = `${s.device.model} · ${s.device.kernel}`;
     const hasNotice = !!(s.config.boot_notice || s.config.boot_guard_count >= 2);
@@ -585,12 +635,17 @@
     if (!banks.includes(state.selectedBank)) state.selectedBank = banks[0];
     $('eemBankSelector').innerHTML = banks.map((b) => `<button class="chip-tab ${b === state.selectedBank ? 'active' : ''}" data-bank="${b}">${esc(BANK_NAMES[b] || 'Bank ' + b)}</button>`).join('');
     $('eemBankSelector').querySelectorAll('[data-bank]').forEach((btn) => {
-      btn.addEventListener('click', () => { state.selectedBank = Number(btn.dataset.bank); renderEem(state.status); });
+      btn.addEventListener('click', () => { state.dirtySliders.delete('eem'); state.selectedBank = Number(btn.dataset.bank); renderEem(state.status); });
     });
 
     const bId = state.selectedBank;
     const off = p.offsets[bId] || { req: 0, hw: 0, ipi: 0 };
     const clm = p.clamps[bId] || { req: 0, hw: 0, ipi: 0 };
+    // Avoid blowing away an in-progress slider drag during background polling
+    if (state.dirtySliders.has('eem') && $('eemOffLiveSlider') && $('eemClmLiveSlider')) {
+      updateEemCalc();
+      return;
+    }
     $('eemBankCards').innerHTML = `
       <div class="card">
         <div class="card-head">
@@ -627,14 +682,14 @@
       </div>`;
 
     const os = $('eemOffLiveSlider'), ol = $('eemOffLiveLabel');
-    os.addEventListener('input', () => { ol.textContent = `${os.value} steps (${(Number(os.value) * 6.25).toFixed(2)} mV)`; });
+    os.addEventListener('input', () => { state.dirtySliders.add('eem'); ol.textContent = `${os.value} steps (${(Number(os.value) * 6.25).toFixed(2)} mV)`; });
     $('btnApplyEemOffLive').addEventListener('click', () => execAndRefresh('set-eem', 'offset', String(bId), os.value));
     $('eemBankCards').querySelectorAll('[data-eem-off-d]').forEach((x) => {
       x.addEventListener('click', () => { const d = Number(x.dataset.eemOffD); os.value = d === 0 ? 0 : Math.max(-30, Math.min(70, Number(os.value) + d)); os.dispatchEvent(new Event('input')); });
     });
 
     const cs = $('eemClmLiveSlider'), cl = $('eemClmLiveLabel');
-    cs.addEventListener('input', () => { cl.textContent = `${cs.value} steps (${(Number(cs.value) * 6.25).toFixed(2)} mV)`; });
+    cs.addEventListener('input', () => { state.dirtySliders.add('eem'); cl.textContent = `${cs.value} steps (${(Number(cs.value) * 6.25).toFixed(2)} mV)`; });
     $('btnApplyEemClmLive').addEventListener('click', () => execAndRefresh('set-eem', 'setclamp', String(bId), cs.value));
     $('eemBankCards').querySelectorAll('[data-eem-clm-d]').forEach((x) => {
       x.addEventListener('click', () => { const d = Number(x.dataset.eemClmD); cs.value = d === 0 ? 0 : Math.max(-30, Math.min(70, Number(cs.value) + d)); cs.dispatchEvent(new Event('input')); });
@@ -869,7 +924,19 @@
     });
 
     // EEM Refresh & Estimator
-    $('btnRefreshEem').addEventListener('click', () => refresh(false, true, 'eem'));
+    $('btnRefreshEem').addEventListener('click', async () => {
+      const b = $('btnRefreshEem');
+      const prev = b.textContent;
+      b.classList.add('is-applying');
+      b.textContent = 'Querying MCUPM…';
+      try {
+        state.dirtySliders.delete('eem');
+        await refresh(false, true, 'eem');
+      } finally {
+        b.classList.remove('is-applying');
+        b.textContent = prev;
+      }
+    });
     $('calcBaseSelect').addEventListener('change', updateEemCalc);
     $('calcStepsSlider').addEventListener('input', updateEemCalc);
 
@@ -985,6 +1052,24 @@
       const r = await bridge.call('diag-report');
       $('diagBox').textContent = (r && r.report) || (r && r.message) || '(empty)';
       toast('Diagnostic report ready', r && r.ok ? 'ok' : 'err');
+    });
+    const runBench = async () => {
+      const b = $('btnRunBench');
+      if (b) { b.classList.add('is-applying'); b.textContent = 'Profiling…'; }
+      try {
+        const r = await bridge.call('bench');
+        const info = bridge.getLastExecInfo ? bridge.getLastExecInfo() : { totalMs: 0 };
+        const hdr = `Last bridge round-trip: ${info.totalMs} ms\n`;
+        $('diagBox').textContent = hdr + ((r && r.report) || (r && r.message) || '(empty)');
+        toast('Latency profile ready', r && r.ok ? 'ok' : 'err');
+      } finally {
+        if (b) { b.classList.remove('is-applying'); b.textContent = 'Profile Latency'; }
+      }
+    };
+    $('btnRunBench').addEventListener('click', runBench);
+    $('modeBadge').addEventListener('click', () => {
+      switchTab('settings');
+      setTimeout(() => { runBench(); $('diagBox').scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 60);
     });
     $('btnCopyDiag').addEventListener('click', async () => {
       try { await navigator.clipboard.writeText($('diagBox').textContent); toast('Copied to clipboard', 'ok'); }

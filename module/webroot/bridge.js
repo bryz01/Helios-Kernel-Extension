@@ -601,27 +601,60 @@
         return { ok: true, log: sim.daemonLog.slice(-20).join('\n') };
       case 'export-config':
         return buildSimStatus().config;
+      case 'bench':
+        return {
+          ok: true,
+          report: [
+            '=== Helios Latency Profile (Preview) ===',
+            'dev_cache: 0 ms (rootmgr=Preview, model=SM-A075F)',
+            'cpu_oc (status+log): 0 ms',
+            'cpufreq (policies): 0 ms',
+            'eem_fast (cached RAM): 0 ms',
+            'gpu (full tables): 0 ms',
+            'battery: 0 ms',
+            'storage: 0 ms',
+            'net+vm: 0 ms',
+            'thermal_zones (12 zones): 0 ms',
+            "eem_cur_volt: skipped (pass 'bench full' to probe MCUPM IPI)"
+          ].join('\n')
+        };
       default:
         return { ok: false, message: `Unknown preview command: ${cmd}` };
     }
   }
 
   let lastExecMs = 0;
+  let lastExecInfo = { totalMs: 0, scriptMs: 0, cmdMs: 0, timings: null };
+
+  function recordTiming(totalMs, parsed) {
+    lastExecMs = Math.round(totalMs);
+    const st = parsed && parsed.status ? parsed.status : parsed;
+    const t = st && st.timings_ms ? st.timings_ms : null;
+    lastExecInfo = {
+      totalMs: lastExecMs,
+      scriptMs: t && typeof t.total === 'number' ? t.total : 0,
+      cmdMs: parsed && typeof parsed.cmd_ms === 'number' ? parsed.cmd_ms : 0,
+      timings: t
+    };
+  }
 
   async function call(cmd, ...args) {
     const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     if (!hasKsu()) {
       const out = simExec(cmd, args);
-      lastExecMs = Math.round(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0);
+      recordTiming(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0, out);
       return out;
     }
     const line = ['/system/bin/sh', shellQuote(HELIOS_CTL), shellQuote(cmd), ...args.map(shellQuote)].join(' ');
     const res = await execRaw(line);
-    lastExecMs = Math.round(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0);
+    const elapsed = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0;
     const text = (res.stdout || '').trim();
     try {
-      return JSON.parse(text);
+      const parsed = JSON.parse(text);
+      recordTiming(elapsed, parsed);
+      return parsed;
     } catch (_) {
+      recordTiming(elapsed, null);
       return {
         ok: false,
         code: res.errno || 1,
@@ -635,7 +668,7 @@
       const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
       const result = simExec(cmd, args);
       const status = buildSimStatus();
-      lastExecMs = Math.round(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0);
+      recordTiming(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0, { result, cmd_ms: 0, status });
       return { result, status };
     }
     // Single root shell spawn for BOTH command execution and scoped status refresh
@@ -657,6 +690,7 @@
     call,
     callWithStatus,
     getLastExecMs: () => lastExecMs,
+    getLastExecInfo: () => lastExecInfo,
     toast,
     setSimFlags(opts) {
       if (typeof opts.eemLoaded === 'boolean') sim.eemLoaded = opts.eemLoaded;

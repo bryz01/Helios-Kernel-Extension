@@ -196,10 +196,11 @@ cfg_set() {
 }
 
 json_str() {
-    # Fast path: zero forks for plain values without quotes, backslashes, tabs, CR/LF, or control chars
+    # Fast path: zero forks for plain values without quotes, backslashes, tabs, or CR/LF.
+    # Avoid [[:cntrl:]] here because Android mksh does not support POSIX character classes reliably.
     case "$1" in
         '') printf '""'; return 0 ;;
-        *\\*|*\"*|*"$_NL"*|*"$_CR"*|*"$_TAB"*|*[[:cntrl:]]*) ;;
+        *\\*|*\"*|*"$_NL"*|*"$_CR"*|*"$_TAB"*) ;;
         *) printf '"%s"' "$1"; return 0 ;;
     esac
     # Single-awk fallback (toybox/mawk/gawk compatible — zero gsub backslash dialect quirks)
@@ -224,6 +225,26 @@ json_str() {
         }
         END { print "\"" }
     '
+}
+
+# Zero-fork monotonic-ish clock in centiseconds (10ms resolution) from /proc/uptime
+now_cs() {
+    _nc_raw=""
+    if IFS= read -r _nc_raw < /proc/uptime 2>/dev/null; then
+        _nc_raw="${_nc_raw%% *}"
+        _nc_s="${_nc_raw%%.*}"
+        _nc_f="${_nc_raw#*.}"
+        case "$_nc_f" in
+            ?) _nc_f="${_nc_f}0" ;;
+            ??) ;;
+            *) _nc_f="00" ;;
+        esac
+        _nc_f="${_nc_f#0}"
+        [ -n "$_nc_f" ] || _nc_f=0
+        _NOW_CS=$(( _nc_s * 100 + _nc_f ))
+    else
+        _NOW_CS=0
+    fi
 }
 
 read_raw() {
@@ -459,11 +480,14 @@ emit_eem_json() {
     [ -r "$EEM_DIR/eem_cur_volt" ] && _has_cur="true"
 
     # IMPORTANT: reading /proc/eem/eem_cur_volt triggers a synchronous MCUPM IPI RPC
-    # (up to 2000ms timeout + mdelay(5) in eem-dbg.c). Only invoke it on eem/full scope!
+    # (up to 2000ms timeout + mdelay(5) in eem-dbg.c). Only invoke it on explicit eem/full scope!
+    # eem_fast reads ONLY cached offset/clamp/disable strings from RAM (zero IPI).
     if [ "$_scope" = "eem" ] || [ "$_scope" = "full" ]; then
         if [ "$_has_cur" = "true" ]; then
             _cur_raw="$(read_raw "$EEM_DIR/eem_cur_volt" 2>/dev/null || true)"
         fi
+    fi
+    if [ "$_scope" = "eem" ] || [ "$_scope" = "eem_fast" ] || [ "$_scope" = "full" ]; then
         if [ "$_has_offset" = "true" ]; then
             _off_raw="$(read_raw "$EEM_DIR/eem_offset" 2>/dev/null || true)"
         fi
@@ -791,9 +815,11 @@ load_dev_cache() {
 
 cmd_status() {
     _scope="${1:-full}"
+    now_cs; _t_start=$_NOW_CS
     ensure_config_dir >/dev/null 2>&1 || true
     load_cfg_cache
     load_dev_cache
+    now_cs; _t_dev=$(( (_NOW_CS - _t_start) * 10 )); _t_prev=$_NOW_CS
     _is_helios="false"
     case "$_kern" in
         *HeliosKernel*|*helios*|*Helios*) _is_helios="true" ;;
@@ -809,16 +835,54 @@ cmd_status() {
         "$(json_str "$_kern")" "$_is_helios" "$(json_str "$_model")" "$(json_str "$_device")" \
         "$(json_str "$_android")" "$(json_str "$_rootmgr")" "$(json_str "$_selinux")" "$(json_str "$_uptime")"
     printf '"cpu_oc":'; emit_cpu_oc_json "$_scope"; printf ','
+    now_cs; _t_cpu_oc=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
     printf '"cpufreq":'; emit_cpufreq_json; printf ','
+    now_cs; _t_cpufreq=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
     printf '"eem":'; emit_eem_json "$_scope"; printf ','
+    now_cs; _t_eem=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
     printf '"gpu":'; emit_gpu_json "$_scope"; printf ','
-    printf '"thermal":'; emit_thermal_json; printf ','
-    printf '"battery":'; emit_battery_json; printf ','
-    printf '"storage":'; emit_storage_json; printf ','
-    printf '"network":'; emit_network_json; printf ','
-    printf '"vm":'; emit_vm_json; printf ','
+    now_cs; _t_gpu=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
+    case "$_scope" in
+        overview|thermal|full)
+            printf '"thermal":'; emit_thermal_json; printf ','
+            ;;
+        *)
+            printf '"thermal":null,'
+            ;;
+    esac
+    now_cs; _t_therm=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
+    case "$_scope" in
+        overview|full)
+            printf '"battery":'; emit_battery_json; printf ','
+            ;;
+        *)
+            printf '"battery":null,'
+            ;;
+    esac
+    now_cs; _t_batt=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
+    case "$_scope" in
+        overview|network|full)
+            printf '"storage":'; emit_storage_json; printf ','
+            ;;
+        *)
+            printf '"storage":null,'
+            ;;
+    esac
+    now_cs; _t_stor=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
+    case "$_scope" in
+        overview|network|full)
+            printf '"network":'; emit_network_json; printf ','
+            printf '"vm":'; emit_vm_json; printf ','
+            ;;
+        *)
+            printf '"network":null,"vm":null,'
+            ;;
+    esac
+    now_cs; _t_netvm=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
     printf '"config":'; emit_config_json
-    printf '}\n'
+    now_cs; _t_total=$(( (_NOW_CS - _t_start) * 10 ))
+    printf ',"timings_ms":{"dev":%d,"cpu_oc":%d,"cpufreq":%d,"eem":%d,"gpu":%d,"thermal":%d,"battery":%d,"storage":%d,"net_vm":%d,"total":%d}}\n' \
+        "$_t_dev" "$_t_cpu_oc" "$_t_cpufreq" "$_t_eem" "$_t_gpu" "$_t_therm" "$_t_batt" "$_t_stor" "$_t_netvm" "$_t_total"
 }
 
 # --- Individual writers (strictly validated) ---
@@ -1692,12 +1756,82 @@ cmd_set_config_batch() {
     write_json_result true "config" "batch" "$_cnt" 0 "Saved $_cnt setting(s)."
 }
 
+cmd_bench() {
+    ensure_config_dir >/dev/null 2>&1 || true
+    load_cfg_cache
+    _rep="=== Helios Latency Profile ==="
+    now_cs; _b0=$_NOW_CS
+    load_dev_cache
+    now_cs; _rep="${_rep}
+dev_cache: $(( (_NOW_CS - _b0) * 10 )) ms (rootmgr=$_rootmgr, model=$_model)"; _b0=$_NOW_CS
+
+    emit_cpu_oc_json cpu >/dev/null
+    now_cs; _rep="${_rep}
+cpu_oc (status+log): $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
+
+    emit_cpufreq_json >/dev/null
+    now_cs; _rep="${_rep}
+cpufreq (policies): $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
+
+    emit_eem_json eem_fast >/dev/null
+    now_cs; _rep="${_rep}
+eem_fast (cached RAM): $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
+
+    emit_gpu_json gpu >/dev/null
+    now_cs; _rep="${_rep}
+gpu (full tables): $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
+
+    emit_battery_json >/dev/null
+    now_cs; _rep="${_rep}
+battery: $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
+
+    emit_storage_json >/dev/null
+    now_cs; _rep="${_rep}
+storage: $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
+
+    emit_network_json >/dev/null
+    emit_vm_json >/dev/null
+    now_cs; _rep="${_rep}
+net+vm: $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
+
+    _tz_cnt=0
+    _tz_slow=""
+    if [ -d "$THERM_ZONE_DIR" ]; then
+        for _z in "$THERM_ZONE_DIR"/thermal_zone*; do
+            [ -r "$_z/type" ] && [ -r "$_z/temp" ] || continue
+            _tz_cnt=$(( _tz_cnt + 1 ))
+            now_cs; _zt0=$_NOW_CS
+            read_one_into _zn "$_z/type" || true
+            read_one_into _zt "$_z/temp" || true
+            now_cs; _zms=$(( (_NOW_CS - _zt0) * 10 ))
+            if [ "$_zms" -ge 20 ]; then
+                _tz_slow="${_tz_slow}
+  SLOW ${_z##*/} (${_zn}): ${_zms} ms"
+            fi
+        done
+    fi
+    now_cs; _rep="${_rep}
+thermal_zones (${_tz_cnt} zones): $(( (_NOW_CS - _b0) * 10 )) ms${_tz_slow}"
+
+    if [ "${1:-}" = "full" ] && [ -r "$EEM_DIR/eem_cur_volt" ]; then
+        now_cs; _b0=$_NOW_CS
+        read_raw "$EEM_DIR/eem_cur_volt" >/dev/null 2>&1 || true
+        now_cs; _rep="${_rep}
+eem_cur_volt (MCUPM IPI): $(( (_NOW_CS - _b0) * 10 )) ms"
+    else
+        _rep="${_rep}
+eem_cur_volt: skipped (pass 'bench full' to probe MCUPM IPI)"
+    fi
+    printf '{"ok":true,"report":%s}\n' "$(json_str "$_rep")"
+}
+
 dispatch_cmd() {
     _dcmd="$1"
     shift 2>/dev/null || true
     case "$_dcmd" in
         status)             cmd_status "$@" ;;
         summary)            cmd_summary ;;
+        bench)              cmd_bench "$@" ;;
         apply-preset)       cmd_apply_preset "$@" ;;
         set-cpu-oc)         cmd_set_cpu_oc "$@" ;;
         set-eem)            cmd_set_eem "$@" ;;
@@ -1738,10 +1872,12 @@ shift 2>/dev/null || true
 if [ "$_cmd" = "run-refresh" ]; then
     _rscope="${1:-overview}"
     shift 2>/dev/null || true
+    now_cs; _rr0=$_NOW_CS
     _res_json="$(dispatch_cmd "$@")"
     _res_rc=$?
+    now_cs; _cmd_ms=$(( (_NOW_CS - _rr0) * 10 ))
     [ -n "$_res_json" ] || _res_json='{"ok":false,"message":"Empty command output"}'
-    printf '{"result":%s,"status":' "$_res_json"
+    printf '{"result":%s,"cmd_ms":%d,"status":' "$_res_json" "$_cmd_ms"
     _CFG_CACHE_LOADED=0
     cmd_status "$_rscope"
     printf '}\n'
