@@ -1,0 +1,6 @@
+id=helios_kernel_ext
+name=Helios Kernel Extension
+version=v1.0.0
+versionCode=100
+author=bryz01
+description=Live WebUI & CLI tuner for HeliosKernel (SM-A075F / MT6789): CPU/GPU OC & voltage, EEM steps & telemetry, thermal maintain/floor/ceiling, TCP congestion & qdisc, and 4GB VM defaults.

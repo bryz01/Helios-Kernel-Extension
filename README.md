@@ -1,1 +1,113 @@
-# Helios-Kernel-Extension
+# Helios Kernel Extension
+
+A **KernelSU / BakaSU / Magisk / APatch module with an offline-first WebUI** built specifically from analyzing [`bryz01/A075f-Kernel-u1`](https://github.com/bryz01/A075f-Kernel-u1/tree/arena/a17dd934-a075f-kernel-u1) (`arena/a17dd934-a075f-kernel-u1`, **HeliosKernel 5.10.233**, Galaxy A07 / SM-A075F / MT6789).
+
+---
+
+## What It Controls
+
+| Feature | Kernel Node(s) | Range / Default | Lives In |
+|---|---|---|---|
+| **CPU Overclock (top row)** | `/sys/module/helioz_cpu_oc/parameters/{little_khz,big_khz}` | `0` (stock 2.0 / 2.2 GHz) or up to `3500000 kHz` | Kernel image |
+| **CPU Top-Row Voltage** | `/sys/module/helioz_cpu_oc/parameters/{little_uv,big_uv}` | `0` (auto) or `boot_uv..min(boot_uv+437500, 1200000) µV` | Kernel image |
+| **CPU Clock Guard & Log** | `/sys/module/helioz_cpu_oc/parameters/{check,status,log}` | `Y` (default) / `N` | Kernel image |
+| **CPU EEM Steps** | `/proc/eem/eem_offset` | `<bank> <-30..70>` (`6.25 mV/step`, `-187.5..+437.5 mV`) | `cpuhvfs.ko` |
+| **CPU EEM Clamp** | `/proc/eem/eem_setclamp` | `<bank> <-30..70>` (`6.25 mV/step`) | `cpuhvfs.ko` |
+| **CPU EEM Telemetry** | `/proc/eem/eem_cur_volt`, `eem_disable`, `eem_sn_disable` | Read-only (refreshes MCUPM first) | `cpuhvfs.ko` |
+| **GPU Voltage Offset** | `/sys/module/mtk_gpufreq_mt6789/parameters/volt_offset_steps` | `-20..32` (`-125..+200 mV`, clamped `550..1100 mV`) | `mtk_gpufreq_mt6789.ko` |
+| **GPU Top-Row OC & Voltage** | `/sys/module/mtk_gpufreq_mt6789/parameters/{oc_khz,oc_uv,oc_status}` | `0` or `1100..2000 MHz`, `own..1100 mV` | `mtk_gpufreq_mt6789.ko` |
+| **GPU Hardware Telemetry** | `/proc/gpufreqv2/{gpufreq_status,gpu_working_opp_table,limit_table}` | Read-only | `mtk_gpufreq_mt6789.ko` |
+| **Thermal Floor (TTJ)** | `/sys/module/thermal_interface/parameters/ttj_floor_mc` | `0` (stock) or `60000..95000 m°C` (default `85000`) | `thermal_interface.ko` |
+| **GPU Thermal Ceiling** | `/sys/module/mtk_gpufreq_mt6789/parameters/thermal_ceiling_mc` | `0` (stock) or `60000..95000 m°C` (default `85000`, 2 °C hyst) | `mtk_gpufreq_mt6789.ko` |
+| **CPU SSRM Thermal Ceiling** | `/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc` | `0` (stock) or `60000..95000 m°C` (default `85000`, 2 °C hyst) | `cpufreq_limit.ko` |
+| **Thermal Maintain Daemon** | `bin/heliosctl daemon-loop` (PID + log + safety cutoff) | Optional, configurable `5–120s` & `90–98 °C` cutoff w/ 2 °C hyst | Module |
+| **Adjustable TCP & QDisc** | `/proc/sys/net/ipv4/tcp_congestion_control`, `default_qdisc`, `tcp_fastopen`, `tcp_ecn`, `tcp_mtu_probing`, `tcp_slow_start_after_idle`, `tcp_tw_reuse` | Dynamically reads `tcp_available_congestion_control` (`bbr`, `cubic`, `reno`) | Kernel image |
+| **Helios 4GB VM Profile** | `/proc/sys/vm/{swappiness,page-cluster,dirty_background_ratio,dirty_ratio,vfs_cache_pressure}` | Helios defaults: `100 / 0 / 5 / 15`, `vfs_cache_pressure` `10..500` | Kernel image |
+| **Drop Page/Slab Caches** | `/proc/sys/vm/drop_caches` | `sync` + write `3`, reports available RAM delta (MB) | Kernel image |
+| **Battery & Power Telemetry** | `/sys/class/power_supply/battery/{capacity,temp,voltage_now,current_now,status,health,cycle_count}` | Read-only live `%`, `°C`, `mV`, `mA`, `W`, health & cycles | Kernel image |
+| **Live CPU Freqs & Governors** | `/sys/devices/system/cpu/cpufreq/policy*`, `/proc/loadavg` | Live cluster frequencies & validated governor switcher (`set-gov`) | Kernel image |
+| **Storage I/O Scheduler** | `/sys/block/{mmcblk0,sda,vda}/queue/{scheduler,read_ahead_kb}` | Auto-detected block queue; validated scheduler & `64..2048 KB` read-ahead | Kernel image |
+| **Diagnostics & Filtered `dmesg`** | `bin/heliosctl diag-report`, `bin/heliosctl dmesg-filter` | README debug dump bundle & last 50 HeliosKernel `dmesg` lines | Module |
+
+> **Stock A07 firmware note:** `cpuhvfs.ko` (`/proc/eem`) and `cpufreq_limit.ko` are not shipped in stock Galaxy A07 `vendor_dlkm`. The WebUI detects their presence automatically and stays fully usable when absent. To add `cpuhvfs.ko`, see `tools/vendor_modules.py swap --add cpuhvfs` in the kernel repository.
+
+---
+
+## WebUI Highlights
+
+* **Zero external CDN / 100% offline** — instant load inside KernelSU, BakaSU, APatch, MMRL, or KsuWebUIStandalone WebView.
+* **Crimson-Ember Obsidian Glassmorphism** — features the cropped custom hero artwork (`webroot/hero.jpg`) as both a live-blurred ambient backdrop and main interactive hero showcase with rain/ember canvas particles, pointer parallax, 3D tilt, specular glass sheen, ripple buttons, pulsing live status dots, and `prefers-reduced-motion` support (plus light theme toggle).
+* **Live Blur, Artwork & Animation Studio** (`Config` tab) — adjust backdrop blur, card glass blur (`backdrop-filter`), backdrop brightness, rain/ember particles, 3D tilt/sheen, and ambient artwork live (persisted in `localStorage`).
+* **Hero Quick Presets** — one-tap `Stock`, `Cool`, `Helios`, and `Bench` preset buttons directly on the main hero showcase card.
+* **Interactive Preview Mode** when opened in a desktop browser without `window.ksu` (with toggles to preview missing `cpuhvfs.ko` / loaded `cpufreq_limit.ko`).
+* **EEM Tab**: reads `eem_cur_volt` *before* `eem_offset` / `eem_setclamp` so MCUPM `hw_offset` / `hw_clamp` are always fresh, cross-references actual `helioz_cpu_oc` `table kHz/uV`, flags values above MediaTek's `+30` step cap, and includes an interactive **P ∝ V² dynamic power calculator**.
+* **Safety First**:
+  * **Apply-on-Boot is OFF by default**, split between *Safe* (TCP/QDisc/VM/Thermal) and *Risky* (CPU/GPU OC, Voltage, EEM).
+  * **Bootloop Guard** tracks incomplete boots (`< 90s` post-boot) and automatically skips OC/voltage/EEM after 2 failed boots.
+  * **Thermal Maintain Safety Cutoff** temporarily drops thermal floor & ceilings to `0` (stock) if `soc_max` reaches the configured cutoff, with 2 °C hysteresis before restoring.
+  * Clear human-readable decoding for kernel write errors (`-ERANGE`, `-EBUSY`, `-EREMOTEIO`, `-EAGAIN`, `-EOPNOTSUPP`, `-EINVAL`).
+
+---
+
+## Build, Test & Preview
+
+```sh
+# Run unit & mock sysfs/procfs integration tests
+sh tests/test_heliosctl.sh
+
+# Build flashable module zip -> dist/Helios-Kernel-Extension-v1.0.0.zip
+sh build.sh
+
+# Live preview the WebUI in a desktop browser (Preview Mode)
+node preview-server.mjs
+```
+
+---
+
+## Installation
+
+1. Flash `dist/Helios-Kernel-Extension-v1.0.0.zip` in **KernelSU / BakaSU**, **APatch**, or **Magisk**.
+2. Reboot.
+3. Open **WebUI** from the module card in KernelSU / BakaSU (or **KsuWebUIStandalone / MMRL** on Magisk).
+4. Tap **Action** in the manager at any time to print a live CLI summary.
+
+### CLI Usage (root shell)
+
+```sh
+CTL=/data/adb/modules/helios_kernel_ext/bin/heliosctl
+
+sh "$CTL" summary
+sh "$CTL" status
+sh "$CTL" set-eem offset 0 -8
+sh "$CTL" set-gpu volt_offset_steps -6
+sh "$CTL" set-thermal ttj_floor_mc 85000
+sh "$CTL" set-net tcp_congestion bbr
+sh "$CTL" restore-vm
+sh "$CTL" reset-stock
+```
+
+Persistent config lives in `/data/adb/helios_ext/config.conf` and survives module updates. Uninstalling the module stops the daemon and removes `/data/adb/helios_ext`.
+
+---
+
+## Repository Structure
+
+```
+├── module/
+│   ├── module.prop            # Module metadata (id=helios_kernel_ext)
+│   ├── customize.sh           # Installer with live HeliosKernel interface probe
+│   ├── service.sh             # Boot service with 90s bootloop guard
+│   ├── action.sh              # Manager Action button live summary
+│   ├── uninstall.sh           # Clean daemon stop & config cleanup
+│   ├── bin/heliosctl          # Pure POSIX sh control, JSON telemetry & daemon CLI
+│   └── webroot/               # Offline-ready WebUI (HTML/CSS/JS/SVG)
+├── tests/test_heliosctl.sh    # End-to-end mock sysfs/procfs + parser test suite
+├── preview-server.mjs         # Zero-dependency preview server for desktop UI testing
+└── build.sh                   # Syntax validator + flashable zip packager
+```
+
+---
+
+## Disclaimer
+
+Overclocking, raising voltage (especially `eem_offset > +30` steps or `oc_uv` / `big_uv` near max), or raising thermal ceilings above `85 °C` increases heat, power draw, and silicon wear. Start from stock, adjust in small steps, and stress-test before ever enabling **Apply OC / Voltage / EEM on Boot**.
