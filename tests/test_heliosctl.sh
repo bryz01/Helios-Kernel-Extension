@@ -1,0 +1,399 @@
+#!/bin/sh
+# End-to-end mock sysfs/procfs test suite for Helios Kernel Extension
+set -eu
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CTL="$REPO_ROOT/module/bin/heliosctl"
+MOCK="$(mktemp -d)"
+PASS=0
+FAIL=0
+
+cleanup() {
+    rm -rf "$MOCK"
+}
+trap cleanup EXIT
+
+ok() { PASS=$((PASS + 1)); printf '  [PASS] %s\n' "$1"; }
+fail() { FAIL=$((FAIL + 1)); printf '  [FAIL] %s\n' "$1"; }
+
+assert_json_ok() {
+    _label="$1"
+    _out="$2"
+    _want_ok="$3"
+    if printf '%s' "$_out" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is ${_want_ok}" 2>/dev/null; then
+        ok "$_label"
+    else
+        fail "$_label (got: $_out)"
+    fi
+}
+
+assert_file_eq() {
+    _label="$1"
+    _path="$2"
+    _want="$3"
+    _got="$(cat "$_path" 2>/dev/null || printf '<MISSING>')"
+    if [ "$_got" = "$_want" ]; then
+        ok "$_label"
+    else
+        fail "$_label (expected '$_want', got '$_got')"
+    fi
+}
+
+echo "== 1. Syntax checks =="
+for f in "$CTL" "$REPO_ROOT/module/customize.sh" "$REPO_ROOT/module/service.sh" "$REPO_ROOT/module/action.sh" "$REPO_ROOT/module/uninstall.sh"; do
+    if sh -n "$f"; then ok "sh -n $(basename "$f")"; else fail "sh -n $(basename "$f")"; fi
+done
+for f in "$REPO_ROOT/module/webroot/parsers.js" "$REPO_ROOT/module/webroot/bridge.js" "$REPO_ROOT/module/webroot/app.js"; do
+    if node --check "$f"; then ok "node --check $(basename "$f")"; else fail "node --check $(basename "$f")"; fi
+done
+
+echo "== 2. Setup mock HeliosKernel sysfs/procfs =="
+mkdir -p \
+    "$MOCK/sys/module/helioz_cpu_oc/parameters" \
+    "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters" \
+    "$MOCK/sys/module/cpufreq_limit/parameters" \
+    "$MOCK/sys/module/thermal_interface/parameters" \
+    "$MOCK/sys/kernel/thermal" \
+    "$MOCK/sys/kernel/gpu" \
+    "$MOCK/sys/class/thermal/thermal_zone0" \
+    "$MOCK/sys/class/thermal/thermal_zone1" \
+    "$MOCK/sys/block/zram0" \
+    "$MOCK/sys/block/mmcblk0/queue" \
+    "$MOCK/sys/class/power_supply/battery" \
+    "$MOCK/sys/devices/system/cpu/cpufreq/policy0" \
+    "$MOCK/sys/devices/system/cpu/cpufreq/policy6" \
+    "$MOCK/proc/eem" \
+    "$MOCK/proc/gpufreqv2" \
+    "$MOCK/proc/sys/net/ipv4" \
+    "$MOCK/proc/sys/net/core" \
+    "$MOCK/proc/sys/vm" \
+    "$MOCK/data/adb/helios_ext"
+
+printf '5.10.233-HeliosKernel\n' > "$MOCK/uname_r"
+printf 'Permissive\n' > "$MOCK/selinux"
+printf 'ro.product.model=SM-A075F\nro.product.device=a07\nro.build.version.release=15\n' > "$MOCK/build.prop"
+printf '1234.56 4567.89\n' > "$MOCK/proc/uptime"
+printf 'MemTotal:        3742848 kB\nMemAvailable:    1800000 kB\nSwapTotal:       4194304 kB\nSwapFree:        3200000 kB\n' > "$MOCK/proc/meminfo"
+printf 'lzo-rle [lz4] lz4hc\n' > "$MOCK/sys/block/zram0/comp_algorithm"
+
+# CPU OC
+printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz"
+printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/big_khz"
+printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_uv"
+printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/big_uv"
+printf 'Y\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/check"
+cat > "$MOCK/sys/module/helioz_cpu_oc/parameters/status" <<'EOF'
+little (cpu 0-5): stock 2000000 kHz, up to 3500000 kHz accepted
+  voltage: 812500 uV at boot, up to 1200000 uV accepted
+  top row set to: 2000000 kHz, voltage left to the firmware
+  csram row 0: 2000 MHz, 812500 uV (word 0x00123456, hw state 0x0)
+  now: row 0 asked for, cores measured at about 1995000 kHz, pll 2000000 kHz (0x83000000 0x80100000), vproc11 812500 uV
+  top row under load: about 1998000 kHz with 2000000 kHz set, 1 s ago
+  firmware heat control: limit -1, running 2000000, row limit -1, hottest core 51000; target 95000, power budget 4200
+  cpufreq: 2000000 kHz, limits 500000 - 2000000 kHz
+  highest frequency allowed: scaling_max_freq says 2000000 kHz, all requests together 2000000 kHz
+  last request: 0; firmware values replaced: frequency 0 times, voltage 0 times
+  table kHz/uV: 2000000/812500 1900000/787500
+big (cpu 6-7): stock 2200000 kHz, up to 3500000 kHz accepted
+  voltage: 762500 uV at boot, up to 1200000 uV accepted
+  top row set to: 2200000 kHz, voltage left to the firmware
+  csram row 0: 2200 MHz, 762500 uV (word 0x00123457, hw state 0x0)
+  now: row 1 asked for, cores measured at about 2099000 kHz, pll 2100000 kHz (0x83000000 0x80120000), vproc12 743750 uV
+  last request: 0; firmware values replaced: frequency 0 times, voltage 0 times
+  table kHz/uV: 2200000/762500 2100000/743750
+EOF
+printf '5 s ago: quote "test" and \\backslash\\ line\n1 s ago: clean line\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/log"
+
+# EEM
+cat > "$MOCK/proc/eem/eem_cur_volt" <<'EOF'
+id:0, DVFS_TABLE
+[0],freq = [2000], eem = [5c], pmic = [42]
+[1],freq = [1900], eem = [58], pmic = [3e]
+id:1, DVFS_TABLE
+[0],freq = [2200], eem = [52], pmic = [3a]
+ipi_ret:0
+EOF
+printf 'bank 0: req_offset=0 hw_offset=0 ipi_ret=0\nbank 1: req_offset=0 hw_offset=0 ipi_ret=0\n' > "$MOCK/proc/eem/eem_offset"
+printf 'bank 0: req_clamp=0 hw_clamp=0 ipi_ret=0\nbank 1: req_clamp=0 hw_clamp=0 ipi_ret=0\n' > "$MOCK/proc/eem/eem_setclamp"
+printf 'eemsn_disable:0\n' > "$MOCK/proc/eem/eem_disable"
+printf 'sn_disable:0\n' > "$MOCK/proc/eem/eem_sn_disable"
+
+# GPU
+printf '0\n' > "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/volt_offset_steps"
+printf '0\n' > "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/oc_khz"
+printf '0\n' > "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/oc_uv"
+printf '85000\n' > "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/thermal_ceiling_mc"
+cat > "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/oc_status" <<'EOF'
+top row: 1100000 kHz, 856.25 mV (without oc_khz and oc_uv: 1100000 kHz, 856.25 mV)
+accepted: oc_khz 1100000 to 2000000, oc_uv 856250 to 1100000
+now: row 32, 700000 kHz, 662.50 mV, GPU off
+highest row allowed: 0 (no limit)
+since the last change: GPU on 1000 ms, on the top row 250 ms, went there 12 times
+EOF
+printf '[GPU-REALOPP]   FmeterFreq: 1098000, Con1Freq: 1100000, ReguVolt: 85625, ReguVsram: 90625\n[GPU-Segment]   SegmentID: 1, WorkingOPPNum: 45, SignedOPPNum: 45\n[Common-Status] Aging: Enable, AVS: Enable, StressTest: Disable, GPM1.0: Disable\n' > "$MOCK/proc/gpufreqv2/gpufreq_status"
+printf '[00] freq: 1100000, volt: 85625, vsram: 90625, posdiv: 1, vaging: 0, power: 1480\n' > "$MOCK/proc/gpufreqv2/gpu_working_opp_table"
+printf '   0         SEGMENT           9          0         44           1           1\n' > "$MOCK/proc/gpufreqv2/limit_table"
+printf '1100\n' > "$MOCK/sys/kernel/gpu/gpu_clock"
+
+# Thermal
+printf '85000\n' > "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc"
+printf '85000\n' > "$MOCK/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc"
+printf '85000, 85000, 85000\n' > "$MOCK/sys/kernel/thermal/ttj"
+printf '95000, 95000, 95000\n' > "$MOCK/sys/kernel/thermal/max_ttj"
+printf '85000\n' > "$MOCK/sys/kernel/thermal/min_ttj"
+printf '0,0,0,2000000,2200000,0,2000000,2100000,0,50000,52000,0\n' > "$MOCK/sys/kernel/thermal/cpu_info"
+printf '48000,1100000,1100000\n' > "$MOCK/sys/kernel/thermal/gpu_info"
+printf '0\n' > "$MOCK/sys/kernel/thermal/is_cpu_limit"
+printf '0\n' > "$MOCK/sys/kernel/thermal/is_gpu_limit"
+printf '48000,49000,50000,51000,49000,48000,52000,53000\n' > "$MOCK/sys/kernel/thermal/cpu_temp"
+printf '45000\n' > "$MOCK/sys/kernel/thermal/target_tpcb"
+printf 'soc_max\n' > "$MOCK/sys/class/thermal/thermal_zone0/type"
+printf '52000\n' > "$MOCK/sys/class/thermal/thermal_zone0/temp"
+printf 'battery\n' > "$MOCK/sys/class/thermal/thermal_zone1/type"
+printf '33000\n' > "$MOCK/sys/class/thermal/thermal_zone1/temp"
+
+# Net & VM
+printf 'bbr\n' > "$MOCK/proc/sys/net/ipv4/tcp_congestion_control"
+printf 'reno cubic bbr\n' > "$MOCK/proc/sys/net/ipv4/tcp_available_congestion_control"
+printf 'fq\n' > "$MOCK/proc/sys/net/core/default_qdisc"
+printf '3\n' > "$MOCK/proc/sys/net/ipv4/tcp_fastopen"
+printf '0\n' > "$MOCK/proc/sys/net/ipv4/tcp_ecn"
+printf '1\n' > "$MOCK/proc/sys/net/ipv4/tcp_mtu_probing"
+printf '0\n' > "$MOCK/proc/sys/net/ipv4/tcp_slow_start_after_idle"
+printf '2\n' > "$MOCK/proc/sys/net/ipv4/tcp_tw_reuse"
+printf '4096\t131072\t6291456\n' > "$MOCK/proc/sys/net/ipv4/tcp_rmem"
+printf '4096\t16384\t4194304\n' > "$MOCK/proc/sys/net/ipv4/tcp_wmem"
+printf '60\n' > "$MOCK/proc/sys/vm/swappiness"
+printf '3\n' > "$MOCK/proc/sys/vm/page-cluster"
+printf '10\n' > "$MOCK/proc/sys/vm/dirty_background_ratio"
+printf '20\n' > "$MOCK/proc/sys/vm/dirty_ratio"
+printf '100\n' > "$MOCK/proc/sys/vm/vfs_cache_pressure"
+printf '0\n' > "$MOCK/proc/sys/vm/drop_caches"
+printf '1.25 1.40 1.15 2/412 5123\n' > "$MOCK/proc/loadavg"
+
+# Battery, cpufreq, storage I/O & dmesg
+printf '82\n' > "$MOCK/sys/class/power_supply/battery/capacity"
+printf '334\n' > "$MOCK/sys/class/power_supply/battery/temp"
+printf '4128000\n' > "$MOCK/sys/class/power_supply/battery/voltage_now"
+printf -- '-512000\n' > "$MOCK/sys/class/power_supply/battery/current_now"
+printf 'Discharging\n' > "$MOCK/sys/class/power_supply/battery/status"
+printf 'Good\n' > "$MOCK/sys/class/power_supply/battery/health"
+printf '47\n' > "$MOCK/sys/class/power_supply/battery/cycle_count"
+
+for p in 0 6; do
+    _pd="$MOCK/sys/devices/system/cpu/cpufreq/policy${p}"
+    printf '0 1 2 3 4 5\n' > "$_pd/related_cpus"
+    printf '1500000\n' > "$_pd/scaling_cur_freq"
+    printf '500000\n' > "$_pd/scaling_min_freq"
+    printf '2000000\n' > "$_pd/scaling_max_freq"
+    printf '2000000\n' > "$_pd/cpuinfo_max_freq"
+    printf 'schedutil\n' > "$_pd/scaling_governor"
+    printf 'schedutil performance powersave\n' > "$_pd/scaling_available_governors"
+done
+printf '6 7\n' > "$MOCK/sys/devices/system/cpu/cpufreq/policy6/related_cpus"
+printf '2200000\n' > "$MOCK/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+printf '2200000\n' > "$MOCK/sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq"
+
+printf 'none [mq-deadline] bfq kyber\n' > "$MOCK/sys/block/mmcblk0/queue/scheduler"
+printf '128\n' > "$MOCK/sys/block/mmcblk0/queue/read_ahead_kb"
+cat > "$MOCK/dmesg" <<'EOF'
+[    1.000] random unrelated kernel message
+[    4.182] helioz_cpu_oc: little (cpu 0-5) stock 2000000 kHz
+[   12.044] gpufreq: volt_offset_steps=0
+[   14.891] [thermal_ttj] ttj_floor_mc=85000
+EOF
+
+run_ctl() { HELIOS_SYS_ROOT="$MOCK" sh "$CTL" "$@"; }
+
+echo "== 3. Status JSON escaping & structure =="
+STATUS_JSON="$(run_ctl status)"
+assert_json_ok "status valid JSON with quotes & backslashes" "$STATUS_JSON" "True"
+if printf '%s' "$STATUS_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['device']['is_helios'] is True and '\\\\backslash\\\\' in d['cpu_oc']['log_raw'] and '\"test\"' in d['cpu_oc']['log_raw'] and d['eem']['available'] is True" 2>/dev/null; then
+    ok "status decodes escaped quotes, backslashes, Helios detection"
+else
+    fail "status field verification failed"
+fi
+
+echo "== 4. CPU OC / Voltage writes & bounds =="
+assert_json_ok "cpu little_khz 2400000" "$(run_ctl set-cpu-oc little_khz 2400000)" "True"
+assert_file_eq "little_khz written" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
+assert_json_ok "cpu big_khz >3.5GHz rejected" "$(run_ctl set-cpu-oc big_khz 3600000 || true)" "False"
+assert_json_ok "cpu big_uv 900000" "$(run_ctl set-cpu-oc big_uv 900000)" "True"
+assert_json_ok "cpu big_uv >1.2V rejected" "$(run_ctl set-cpu-oc big_uv 1250000 || true)" "False"
+assert_json_ok "cpu check N" "$(run_ctl set-cpu-oc check N)" "True"
+assert_file_eq "cpu check written Y/N" "$MOCK/sys/module/helioz_cpu_oc/parameters/check" "N"
+
+echo "== 5. EEM offset & clamp exact single-space format =="
+assert_json_ok "eem offset bank 0 -12" "$(run_ctl set-eem offset 0 -12)" "True"
+assert_file_eq "eem_offset format '0 -12'" "$MOCK/proc/eem/eem_offset" "0 -12"
+assert_json_ok "eem offset bank 1 +35 (Helios extended range)" "$(run_ctl set-eem offset 1 35)" "True"
+assert_file_eq "eem_offset format '1 35'" "$MOCK/proc/eem/eem_offset" "1 35"
+assert_json_ok "eem offset -31 rejected" "$(run_ctl set-eem offset 0 -31 || true)" "False"
+assert_json_ok "eem offset +71 rejected" "$(run_ctl set-eem offset 0 71 || true)" "False"
+assert_json_ok "eem bad bank rejected" "$(run_ctl set-eem offset 5 0 || true)" "False"
+assert_json_ok "eem clamp bank 0 20" "$(run_ctl set-eem clamp 0 20)" "True"
+assert_file_eq "eem_setclamp format '0 20'" "$MOCK/proc/eem/eem_setclamp" "0 20"
+
+echo "== 6. GPU voltage & OC =="
+assert_json_ok "gpu volt_offset_steps -8" "$(run_ctl set-gpu volt_offset_steps -8)" "True"
+assert_file_eq "volt_offset_steps written" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/volt_offset_steps" "-8"
+assert_json_ok "gpu volt_offset_steps -21 rejected" "$(run_ctl set-gpu volt_offset_steps -21 || true)" "False"
+assert_json_ok "gpu volt_offset_steps +33 rejected" "$(run_ctl set-gpu volt_offset_steps 33 || true)" "False"
+assert_json_ok "gpu oc_khz 1250000" "$(run_ctl set-gpu oc_khz 1250000)" "True"
+assert_json_ok "gpu oc_khz 2100000 rejected" "$(run_ctl set-gpu oc_khz 2100000 || true)" "False"
+assert_json_ok "gpu oc_uv 950000" "$(run_ctl set-gpu oc_uv 950000)" "True"
+assert_json_ok "gpu oc_uv 1150000 rejected" "$(run_ctl set-gpu oc_uv 1150000 || true)" "False"
+
+echo "== 7. Thermal floor, ceiling & maintain hysteresis =="
+assert_json_ok "ttj_floor_mc 88000" "$(run_ctl set-thermal ttj_floor_mc 88000)" "True"
+assert_json_ok "ttj_floor_mc 55000 rejected" "$(run_ctl set-thermal ttj_floor_mc 55000 || true)" "False"
+assert_json_ok "gpu_ceiling_mc 90000" "$(run_ctl set-thermal gpu_ceiling_mc 90000)" "True"
+assert_json_ok "cpu_ceiling_mc 0 (stock)" "$(run_ctl set-thermal cpu_ceiling_mc 0)" "True"
+# Drift re-apply
+printf '72000\n' > "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc"
+run_ctl daemon-tick >/dev/null
+assert_file_eq "daemon-tick re-applies drifted ttj_floor_mc" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "88000"
+# Safety cutoff + hysteresis
+run_ctl set-config thermal_safety_cutoff_mc 95000 >/dev/null
+printf '96000\n' > "$MOCK/sys/class/thermal/thermal_zone0/temp"
+run_ctl daemon-tick >/dev/null
+assert_file_eq "safety cutoff drops ttj_floor_mc to 0" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "0"
+printf '94000\n' > "$MOCK/sys/class/thermal/thermal_zone0/temp"
+run_ctl daemon-tick >/dev/null
+assert_file_eq "hysteresis holds cutoff at 94 C" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "0"
+printf '92500\n' > "$MOCK/sys/class/thermal/thermal_zone0/temp"
+run_ctl daemon-tick >/dev/null
+assert_file_eq "cutoff clears <= 93 C & restores 88000" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "88000"
+
+echo "== 8. TCP & VM controls =="
+assert_json_ok "tcp cubic" "$(run_ctl set-net tcp_congestion cubic)" "True"
+assert_file_eq "tcp written cubic" "$MOCK/proc/sys/net/ipv4/tcp_congestion_control" "cubic"
+assert_json_ok "tcp invalid rejected" "$(run_ctl set-net tcp_congestion bogus || true)" "False"
+assert_json_ok "tcp bbr" "$(run_ctl set-net tcp_congestion bbr)" "True"
+assert_json_ok "default_qdisc fq_codel" "$(run_ctl set-net default_qdisc fq_codel)" "True"
+assert_json_ok "restore-vm Helios 4GB defaults" "$(run_ctl restore-vm)" "True"
+assert_file_eq "vm swappiness 100" "$MOCK/proc/sys/vm/swappiness" "100"
+assert_file_eq "vm page-cluster 0" "$MOCK/proc/sys/vm/page-cluster" "0"
+assert_file_eq "vm dirty_bg 5" "$MOCK/proc/sys/vm/dirty_background_ratio" "5"
+assert_file_eq "vm dirty_ratio 15" "$MOCK/proc/sys/vm/dirty_ratio" "15"
+
+echo "== 9. Bootloop guard =="
+run_ctl set-config apply_oc_on_boot 1 >/dev/null
+printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz"
+run_ctl boot-apply
+assert_file_eq "boot-apply 1 applies OC and sets guard=1" "$MOCK/data/adb/helios_ext/boot_guard" "1"
+assert_file_eq "boot-apply 1 restored little_khz=2400000" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
+printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz"
+run_ctl boot-apply
+assert_file_eq "boot-apply 2 sets guard=2" "$MOCK/data/adb/helios_ext/boot_guard" "2"
+printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz"
+run_ctl boot-apply
+assert_file_eq "boot-apply 3 skips OC when guard>=2" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "0"
+if [ -f "$MOCK/data/adb/helios_ext/boot_notice" ]; then ok "boot_notice created"; else fail "boot_notice missing"; fi
+run_ctl reset-boot-guard >/dev/null
+assert_file_eq "reset-boot-guard zeroes counter" "$MOCK/data/adb/helios_ext/boot_guard" "0"
+
+echo "== 10. Reset to stock & missing /proc/eem =="
+assert_json_ok "reset-stock" "$(run_ctl reset-stock)" "True"
+assert_file_eq "reset-stock zeroes gpu oc_khz" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/oc_khz" "0"
+rm -rf "$MOCK/proc/eem"
+MISSING_STATUS="$(run_ctl status)"
+if printf '%s' "$MISSING_STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['eem']['available'] is False" 2>/dev/null; then
+    ok "status gracefully handles absent /proc/eem"
+else
+    fail "absent /proc/eem broke status JSON"
+fi
+
+echo "== 11. JS telemetry parsers unit tests =="
+node -e "
+const P = require('$REPO_ROOT/module/webroot/parsers.js');
+const assert = require('assert');
+const cpu = P.parseCpuOcStatus(\`little (cpu 0-5): stock 2000000 kHz, up to 3500000 kHz accepted
+  voltage: 812500 uV at boot, up to 1200000 uV accepted
+  top row set to: 2400000 kHz, at least 900000 uV
+  csram row 0: 2400 MHz, 900000 uV (word 0x1, hw state 0x0)
+  now: row 0 asked for, cores measured at about 2390000 kHz, pll 2400000 kHz (0x1 0x2), vproc11 900000 uV
+  last request: 0; firmware values replaced: frequency 2 times, voltage 1 times
+  table kHz/uV: 2400000/900000 1900000/787500\`);
+assert.strictEqual(cpu.little.setKhz, 2400000);
+assert.strictEqual(cpu.little.setUv, 900000);
+assert.strictEqual(cpu.little.railName, 'vproc11');
+assert.strictEqual(cpu.little.table.length, 2);
+
+const eem = P.parseEem({
+  offset_raw: 'bank 0: req_offset=-12 hw_offset=-12 ipi_ret=0\nbank 1: req_offset=35 hw_offset=30 ipi_ret=0',
+  clamp_raw: 'bank 0: req_clamp=20 hw_clamp=20 ipi_ret=0',
+  cur_volt_raw: 'id:0, DVFS_TABLE\n[0],freq = [2000], eem = [5c], pmic = [42]\nipi_ret:0'
+});
+assert.strictEqual(eem.offsets[0].req, -12);
+assert.strictEqual(eem.offsets[1].hw, 30);
+assert.strictEqual(eem.tables[0][0].pmicHex, '42');
+assert.strictEqual(eem.ipiRet, 0);
+
+const gpu = P.parseGpuStatus({
+  oc_status_raw: 'top row: 1200000 kHz, 900.00 mV (without oc_khz and oc_uv: 1100000 kHz, 856.25 mV)\naccepted: oc_khz 1100000 to 2000000, oc_uv 856250 to 1100000\nnow: row 0, 1200000 kHz, 900.00 mV, GPU on\nhighest row allowed: 0 (no limit)\nsince the last change: GPU on 1000 ms, on the top row 500 ms, went there 4 times',
+  gpufreq_status_raw: '[GPU-REALOPP]   FmeterFreq: 1199000, Con1Freq: 1200000, ReguVolt: 90000, ReguVsram: 95000\n[Common-Status] Aging: Enable, AVS: Enable, StressTest: Disable, GPM1.0: Disable',
+  opp_table_raw: '[00] freq: 1200000, volt: 90000, vsram: 95000, posdiv: 1, vaging: 0, power: 1620',
+  limit_table_raw: '   2      THERMAL_AP           7         -1         -1           1           1'
+});
+assert.strictEqual(gpu.topKhz, 1200000);
+assert.strictEqual(gpu.topMs, 500);
+assert.strictEqual(gpu.reguVolt, '900.00');
+assert.strictEqual(gpu.oppRows[0].power, 1620);
+assert.strictEqual(gpu.limitRows[0].name, 'THERMAL_AP');
+console.log('  [PASS] parsers.js assertions passed');
+" && PASS=$((PASS + 1)) || fail "parsers.js unit tests"
+
+echo "== 12. New module features (battery, cpufreq, storage, vfs, drop-caches, diag, dmesg) =="
+if printf '%s' "$STATUS_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['battery']['capacity']=='82' and d['battery']['health']=='Good' and len(d['cpufreq']['policies'])==2 and d['cpufreq']['loadavg']=='1.25 1.40 1.15' and d['storage']['device']=='mmcblk0' and d['storage']['scheduler']=='mq-deadline' and d['vm']['vfs_cache_pressure']=='100'" 2>/dev/null; then
+    ok "status includes battery, cpufreq, storage, vfs_cache_pressure"
+else
+    fail "status missing new telemetry fields"
+fi
+assert_json_ok "set-gov 0 performance" "$(run_ctl set-gov 0 performance)" "True"
+assert_file_eq "policy0 governor written" "$MOCK/sys/devices/system/cpu/cpufreq/policy0/scaling_governor" "performance"
+assert_json_ok "set-gov invalid rejected" "$(run_ctl set-gov 0 bogus || true)" "False"
+assert_json_ok "set-gov bad policy rejected" "$(run_ctl set-gov 9 schedutil || true)" "False"
+
+assert_json_ok "set-io scheduler bfq" "$(run_ctl set-io scheduler bfq)" "True"
+assert_file_eq "io scheduler written bfq" "$MOCK/sys/block/mmcblk0/queue/scheduler" "bfq"
+assert_json_ok "set-io invalid scheduler rejected" "$(run_ctl set-io scheduler bogus || true)" "False"
+assert_json_ok "set-io read_ahead_kb 512" "$(run_ctl set-io read_ahead_kb 512)" "True"
+assert_file_eq "io read_ahead_kb written 512" "$MOCK/sys/block/mmcblk0/queue/read_ahead_kb" "512"
+assert_json_ok "set-io read_ahead_kb out-of-range rejected" "$(run_ctl set-io read_ahead_kb 4096 || true)" "False"
+
+assert_json_ok "set-vm vfs_cache_pressure 50" "$(run_ctl set-vm vfs_cache_pressure 50)" "True"
+assert_file_eq "vfs_cache_pressure written 50" "$MOCK/proc/sys/vm/vfs_cache_pressure" "50"
+assert_json_ok "set-vm vfs_cache_pressure 5 rejected" "$(run_ctl set-vm vfs_cache_pressure 5 || true)" "False"
+assert_json_ok "drop-caches" "$(run_ctl drop-caches)" "True"
+assert_file_eq "drop_caches received 3" "$MOCK/proc/sys/vm/drop_caches" "3"
+
+DIAG_JSON="$(run_ctl diag-report)"
+if printf '%s' "$DIAG_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and 'helioz_cpu_oc/status' in d['report'] and 'mtk_gpufreq_mt6789/oc_status' in d['report']" 2>/dev/null; then
+    ok "diag-report emits valid bundle"
+else
+    fail "diag-report failed"
+fi
+
+DMESG_JSON="$(run_ctl dmesg-filter)"
+if printf '%s' "$DMESG_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and 'helioz_cpu_oc' in d['log'] and 'thermal_ttj' in d['log'] and 'unrelated' not in d['log']" 2>/dev/null; then
+    ok "dmesg-filter isolates HeliosKernel lines"
+else
+    fail "dmesg-filter failed"
+fi
+
+# Verify safe boot persistence restores governor, scheduler, read_ahead_kb & vfs_cache_pressure
+run_ctl set-config apply_safe_on_boot 1 >/dev/null
+printf 'schedutil\n' > "$MOCK/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
+printf 'none [mq-deadline] bfq kyber\n' > "$MOCK/sys/block/mmcblk0/queue/scheduler"
+printf '128\n' > "$MOCK/sys/block/mmcblk0/queue/read_ahead_kb"
+printf '100\n' > "$MOCK/proc/sys/vm/vfs_cache_pressure"
+run_ctl boot-apply
+assert_file_eq "boot-apply restores policy0 governor" "$MOCK/sys/devices/system/cpu/cpufreq/policy0/scaling_governor" "performance"
+assert_file_eq "boot-apply restores io scheduler" "$MOCK/sys/block/mmcblk0/queue/scheduler" "bfq"
+assert_file_eq "boot-apply restores read_ahead_kb" "$MOCK/sys/block/mmcblk0/queue/read_ahead_kb" "512"
+assert_file_eq "boot-apply restores vfs_cache_pressure" "$MOCK/proc/sys/vm/vfs_cache_pressure" "50"
+
+echo ""
+echo "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

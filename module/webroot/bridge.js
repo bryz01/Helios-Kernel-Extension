@@ -1,0 +1,605 @@
+/* Helios Kernel Extension — KernelSU / BakaSU / Magisk WebUI bridge + Preview simulator */
+(function (global) {
+  'use strict';
+
+  const HELIOS_CTL = '/data/adb/modules/helios_kernel_ext/bin/heliosctl';
+  let cbSeq = 0;
+
+  function hasKsu() {
+    return typeof global.ksu !== 'undefined' && global.ksu && typeof global.ksu.exec === 'function';
+  }
+
+  function shellQuote(arg) {
+    const s = String(arg);
+    return "'" + s.replace(/'/g, "'\\''") + "'";
+  }
+
+  function execRaw(command, options) {
+    return new Promise((resolve) => {
+      if (!hasKsu()) {
+        resolve({ errno: 127, stdout: '', stderr: 'No window.ksu bridge available' });
+        return;
+      }
+      const cbName = '__helios_cb_' + Date.now() + '_' + (cbSeq++);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        delete global[cbName];
+        resolve({ errno: 124, stdout: '', stderr: 'Command timed out after 12s' });
+      }, 12000);
+
+      global[cbName] = function (errno, stdout, stderr) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        delete global[cbName];
+        resolve({
+          errno: Number(errno) || 0,
+          stdout: typeof stdout === 'string' ? stdout : String(stdout || ''),
+          stderr: typeof stderr === 'string' ? stderr : String(stderr || '')
+        });
+      };
+
+      try {
+        const optsJson = options ? JSON.stringify(options) : '{}';
+        if (global.ksu.exec.length === 1) {
+          // Rare synchronous fallback
+          const out = global.ksu.exec(command);
+          global[cbName](0, out, '');
+        } else {
+          global.ksu.exec(command, optsJson, cbName);
+        }
+      } catch (e) {
+        clearTimeout(timer);
+        delete global[cbName];
+        resolve({ errno: 1, stdout: '', stderr: String(e && e.message ? e.message : e) });
+      }
+    });
+  }
+
+  // --- Interactive Preview Mode Simulator (matching exact HeliosKernel source formats) ---
+  const sim = {
+    eemLoaded: true,
+    cpuLimitLoaded: false,
+    tick: 0,
+    littleKhz: 0,
+    bigKhz: 0,
+    littleUv: 0,
+    bigUv: 0,
+    cpuCheck: 'Y',
+    eemOffset: [0, 0, 0, 0],
+    eemClamp: [0, 0, 0, 0],
+    gpuSteps: 0,
+    gpuOcKhz: 0,
+    gpuOcUv: 0,
+    ttjFloorMc: 85000,
+    gpuCeilMc: 85000,
+    cpuCeilMc: 85000,
+    maintainEnabled: false,
+    maintainInterval: 15,
+    safetyCutoffMc: 0,
+    tcpCong: 'bbr',
+    qdisc: 'fq',
+    tfo: '3',
+    ecn: '0',
+    mtuProbe: '1',
+    ssai: '0',
+    twReuse: '2',
+    swappiness: 100,
+    pageCluster: 0,
+    dirtyBg: 5,
+    dirtyRatio: 15,
+    vfsPressure: 100,
+    gov0: 'schedutil',
+    gov6: 'schedutil',
+    ioSched: 'mq-deadline',
+    ioReadAhead: 512,
+    safeBoot: false,
+    ocBoot: false,
+    bootGuard: 0,
+    daemonLog: ['[12:00:01] Thermal maintain daemon initialized (preview)'],
+    cpuLog: ['18 s ago: initialized preview telemetry (HeliosKernel 5.10.233)']
+  };
+
+  function simStepVolt(baseUv, steps) {
+    return Math.round(baseUv + steps * 6250);
+  }
+
+  function buildSimStatus() {
+    sim.tick++;
+    const wave = Math.round(Math.sin(sim.tick / 2.2) * 3800 + Math.cos(sim.tick / 3.7) * 1600);
+    const socMc = 48500 + wave + (sim.bigKhz > 2200000 ? 6000 : 0) + (sim.gpuOcKhz > 1100000 ? 4000 : 0);
+    const littleEffKhz = sim.littleKhz || 2000000;
+    const bigEffKhz = sim.bigKhz || 2200000;
+    const littleBaseUv = 812500 + sim.eemOffset[0] * 6250;
+    const bigBaseUv = 762500 + sim.eemOffset[1] * 6250;
+    const littleRow0Uv = Math.max(littleBaseUv, sim.littleUv || 0);
+    const bigRow0Uv = Math.max(bigBaseUv, sim.bigUv || 0);
+
+    const littleTable = [
+      [littleEffKhz, littleRow0Uv], [1900000, 787500 + sim.eemOffset[0] * 6250],
+      [1800000, 762500 + sim.eemOffset[0] * 6250], [1600000, 718750 + sim.eemOffset[0] * 6250],
+      [1400000, 681250 + sim.eemOffset[0] * 6250], [1200000, 643750 + sim.eemOffset[0] * 6250],
+      [900000, 600000 + sim.eemOffset[0] * 6250], [500000, 562500 + sim.eemOffset[0] * 6250]
+    ];
+    const bigTable = [
+      [bigEffKhz, bigRow0Uv], [2100000, 743750 + sim.eemOffset[1] * 6250],
+      [2000000, 718750 + sim.eemOffset[1] * 6250], [1800000, 687500 + sim.eemOffset[1] * 6250],
+      [1600000, 650000 + sim.eemOffset[1] * 6250], [1300000, 612500 + sim.eemOffset[1] * 6250],
+      [1000000, 581250 + sim.eemOffset[1] * 6250], [650000, 550000 + sim.eemOffset[1] * 6250]
+    ];
+
+    const cpuStatusRaw = [
+      `little (cpu 0-5): stock 2000000 kHz, up to 3500000 kHz accepted`,
+      `  voltage: 812500 uV at boot, up to 1200000 uV accepted`,
+      sim.littleUv ? `  top row set to: ${littleEffKhz} kHz, at least ${sim.littleUv} uV` : `  top row set to: ${littleEffKhz} kHz, voltage left to the firmware`,
+      `  csram row 0: ${Math.floor(littleEffKhz / 1000)} MHz, ${littleRow0Uv} uV (word 0x00130${(littleRow0Uv/1000).toFixed(0)}, hw state 0x0)`,
+      `  now: row 0 asked for, cores measured at about ${littleEffKhz - 4000} kHz, pll ${littleEffKhz} kHz (0x83000000 0x80100000), vproc11 ${littleRow0Uv} uV`,
+      `  top row under load: about ${littleEffKhz - 3000} kHz with ${littleEffKhz} kHz set, 1 s ago`,
+      `  firmware heat control: limit -1, running ${littleEffKhz}, row limit -1, hottest core ${socMc - 1800}; target 95000, power budget 4200`,
+      `  cpufreq: ${littleEffKhz} kHz, limits 500000 - ${littleEffKhz} kHz`,
+      `  highest frequency allowed: scaling_max_freq says ${littleEffKhz} kHz, all requests together ${littleEffKhz} kHz`,
+      `  last request: 0; firmware values replaced: frequency 0 times, voltage 0 times`,
+      `  table kHz/uV: ${littleTable.map(([f, u]) => `${f}/${Math.max(500000, Math.round(u))}`).join(' ')}`,
+      `big (cpu 6-7): stock 2200000 kHz, up to 3500000 kHz accepted`,
+      `  voltage: 762500 uV at boot, up to 1200000 uV accepted`,
+      sim.bigUv ? `  top row set to: ${bigEffKhz} kHz, at least ${sim.bigUv} uV` : `  top row set to: ${bigEffKhz} kHz, voltage left to the firmware`,
+      `  csram row 0: ${Math.floor(bigEffKhz / 1000)} MHz, ${bigRow0Uv} uV (word 0x00140${(bigRow0Uv/1000).toFixed(0)}, hw state 0x0)`,
+      `  now: row 1 asked for, cores measured at about 2096000 kHz, pll 2100000 kHz (0x83000000 0x80120000), vproc12 ${bigBaseUv - 18750} uV`,
+      `  top row under load: about ${bigEffKhz - 5000} kHz with ${bigEffKhz} kHz set, 2 s ago`,
+      `  firmware heat control: limit -1, running 2100000, row limit -1, hottest core ${socMc}; target 95000, power budget 4200`,
+      `  cpufreq: 2100000 kHz, limits 650000 - ${bigEffKhz} kHz`,
+      `  highest frequency allowed: scaling_max_freq says ${bigEffKhz} kHz, all requests together ${bigEffKhz} kHz`,
+      `  last request: 0; firmware values replaced: frequency 0 times, voltage 0 times`,
+      `  table kHz/uV: ${bigTable.map(([f, u]) => `${f}/${Math.max(500000, Math.round(u))}`).join(' ')}`
+    ].join('\n');
+
+    const gpuBaseMv100 = Math.max(55000, Math.min(110000, 85625 + sim.gpuSteps * 625));
+    const gpuTopMv100 = sim.gpuOcUv ? Math.max(gpuBaseMv100, Math.round(sim.gpuOcUv / 10)) : gpuBaseMv100;
+    const gpuTopKhz = sim.gpuOcKhz || 1100000;
+    const gpuStatusRaw = [
+      `top row: ${gpuTopKhz} kHz, ${(gpuTopMv100 / 100).toFixed(2)} mV (without oc_khz and oc_uv: 1100000 kHz, ${(gpuBaseMv100 / 100).toFixed(2)} mV)`,
+      `accepted: oc_khz 1100000 to 2000000, oc_uv ${gpuBaseMv100 * 10} to 1100000`,
+      `now: row ${sim.tick % 3 === 0 ? 0 : 18}, ${sim.tick % 3 === 0 ? gpuTopKhz : 875000} kHz, ${sim.tick % 3 === 0 ? (gpuTopMv100 / 100).toFixed(2) : (Math.max(55000, 74375 + sim.gpuSteps * 625) / 100).toFixed(2)} mV, GPU ${sim.tick % 4 === 0 ? 'off' : 'on'}`,
+      `highest row allowed: 0 (no limit)`,
+      `since the last change: GPU on 48200 ms, on the top row 15430 ms, went there 412 times`
+    ].join('\n');
+
+    const gpuFreqTableRows = [
+      [gpuTopKhz, gpuTopMv100, Math.max(75000, Math.min(gpuTopMv100 + 5000, 110000)), 1, 0, Math.round(1480 * (gpuTopKhz / 1100000) * Math.pow(gpuTopMv100 / 85625, 2))],
+      [1050000, 82500 + sim.gpuSteps * 625, 87500, 1, 0, 1290],
+      [1000000, 79375 + sim.gpuSteps * 625, 85000, 1, 0, 1120],
+      [950000, 76875 + sim.gpuSteps * 625, 85000, 1, 0, 995],
+      [875000, 73125 + sim.gpuSteps * 625, 80000, 1, 0, 820],
+      [750000, 68125 + sim.gpuSteps * 625, 75000, 2, 0, 620],
+      [600000, 63125 + sim.gpuSteps * 625, 75000, 2, 0, 445],
+      [480000, 59375 + sim.gpuSteps * 625, 75000, 2, 0, 315],
+      [390000, 56250 + sim.gpuSteps * 625, 75000, 2, 0, 240]
+    ];
+
+    const gpuOppRaw = gpuFreqTableRows.map((r, i) => {
+      const v = Math.max(55000, Math.min(110000, r[1]));
+      const vs = Math.max(v, Math.min(110000, r[2]));
+      return `[${String(i).padStart(2, '0')}] freq: ${r[0]}, volt: ${v}, vsram: ${vs}, posdiv: ${r[3]}, vaging: ${r[4]}, power: ${r[5]}`;
+    }).join('\n');
+
+    const gpufreqStatusRaw = [
+      `[GPUFREQ-DEBUG] Current Status of GPUFREQ`,
+      `[GPU-OPP]       Index: 0, Freq: ${gpuTopKhz}, Volt: ${gpuTopMv100}, Vsram: ${Math.min(110000, gpuTopMv100 + 5000)}`,
+      `[GPU-REALOPP]   FmeterFreq: ${gpuTopKhz - 1200}, Con1Freq: ${gpuTopKhz}, ReguVolt: ${gpuTopMv100}, ReguVsram: ${Math.min(110000, gpuTopMv100 + 5000)}`,
+      `[GPU-Power]     PowerCount: 1, CG: 1, MTCMOS: 1, BUCK: 1`,
+      `[GPU-Segment]   SegmentID: 1, WorkingOPPNum: 45, SignedOPPNum: 45`,
+      `[GPU-LimitC]    CeilingIndex: 0, Limiter: 12, Priority: 0`,
+      `[Common-Status] Dual Buck: False, GPUEB Support: Off`,
+      `[Common-Status] Aging: Enable, AVS: Enable, StressTest: Disable, GPM1.0: Disable`
+    ].join('\n');
+
+    const limitTableRaw = [
+      `[id]          [name]  [priority]  [ceiling]    [floor]  [c_enable]  [f_enable]`,
+      `   0         SEGMENT           9          0         44           1           1`,
+      `   1           DEBUG           8         -1         -1           1           1`,
+      `   2      THERMAL_AP           7         -1         -1           1           1`,
+      `   3      THERMAL_EB           7         -1         -1           1           1`,
+      `   4         PBM_BATT          6         -1         -1           1           1`
+    ].join('\n');
+
+    const eemCurVoltRaw = sim.eemLoaded ? [
+      `id:0, DVFS_TABLE`,
+      ...littleTable.map(([f, u], i) => `[${i}],freq = [${Math.round(f / 1000)}], eem = [${(0x40 + (7 - i) * 4 + sim.eemOffset[0]).toString(16)}], pmic = [${Math.max(0x10, Math.round((u - 400000) / 6250)).toString(16)}]`),
+      `id:1, DVFS_TABLE`,
+      ...bigTable.map(([f, u], i) => `[${i}],freq = [${Math.round(f / 1000)}], eem = [${(0x3a + (7 - i) * 4 + sim.eemOffset[1]).toString(16)}], pmic = [${Math.max(0x10, Math.round((u - 400000) / 6250)).toString(16)}]`),
+      `ipi_ret:0`
+    ].join('\n') : '';
+
+    const eemOffsetRaw = sim.eemLoaded
+      ? [0, 1, 2, 3].map((b) => `bank ${b}: req_offset=${sim.eemOffset[b]} hw_offset=${Math.min(30, sim.eemOffset[b])} ipi_ret=0`).join('\n')
+      : '';
+    const eemClampRaw = sim.eemLoaded
+      ? [0, 1, 2, 3].map((b) => `bank ${b}: req_clamp=${sim.eemClamp[b]} hw_clamp=${sim.eemClamp[b]} ipi_ret=0`).join('\n')
+      : '';
+
+    const effTtj = sim.ttjFloorMc > 0 ? Math.max(85000, sim.ttjFloorMc) : 78000;
+    const cpuTemps = [socMc - 2600, socMc - 2400, socMc - 2100, socMc - 1900, socMc - 2200, socMc - 2500, socMc - 300, socMc];
+
+    return {
+      ok: true,
+      mock: true,
+      device: {
+        kernel: '5.10.233-HeliosKernel',
+        is_helios: true,
+        model: 'SM-A075F',
+        device: 'a07',
+        android: '15',
+        root_manager: 'Preview (Simulated)',
+        selinux: 'Permissive',
+        uptime_s: 1240 + sim.tick * 3
+      },
+      cpu_oc: {
+        available: true,
+        little_khz: String(sim.littleKhz),
+        big_khz: String(sim.bigKhz),
+        little_uv: String(sim.littleUv),
+        big_uv: String(sim.bigUv),
+        check: sim.cpuCheck,
+        status_raw: cpuStatusRaw,
+        log_raw: sim.cpuLog.slice(-16).join('\n')
+      },
+      cpufreq: {
+        loadavg: `${(1.18 + (sim.tick % 5) * 0.14).toFixed(2)} 1.32 1.09`,
+        policies: [
+          {
+            id: 0,
+            name: 'policy0',
+            cpus: '0 1 2 3 4 5',
+            cur_khz: String(Math.round(littleEffKhz * (sim.gov0 === 'performance' ? 1 : (0.72 + (sim.tick % 3) * 0.11)))),
+            min_khz: '500000',
+            max_khz: String(littleEffKhz),
+            hw_max_khz: String(littleEffKhz),
+            governor: sim.gov0,
+            available_governors: 'schedutil performance powersave ondemand'
+          },
+          {
+            id: 6,
+            name: 'policy6',
+            cpus: '6 7',
+            cur_khz: String(Math.round(bigEffKhz * (sim.gov6 === 'performance' ? 1 : (0.68 + (sim.tick % 4) * 0.1)))),
+            min_khz: '650000',
+            max_khz: String(bigEffKhz),
+            hw_max_khz: String(bigEffKhz),
+            governor: sim.gov6,
+            available_governors: 'schedutil performance powersave ondemand'
+          }
+        ]
+      },
+      battery: {
+        available: true,
+        capacity: '82',
+        temp_dc: String(334 + (sim.tick % 4) * 2),
+        voltage_uv: '4128000',
+        current_ua: String(sim.tick % 3 === 0 ? -485000 : -612000),
+        status: 'Discharging',
+        health: 'Good',
+        cycle_count: '47'
+      },
+      storage: {
+        available: true,
+        device: 'mmcblk0',
+        scheduler: sim.ioSched,
+        available_schedulers: 'none mq-deadline bfq kyber',
+        read_ahead_kb: String(sim.ioReadAhead)
+      },
+      eem: {
+        available: sim.eemLoaded,
+        has_offset: sim.eemLoaded,
+        has_clamp: sim.eemLoaded,
+        has_cur_volt: sim.eemLoaded,
+        min_steps: -30,
+        max_steps: 70,
+        mtk_max_steps: 30,
+        step_mv: 6.25,
+        cur_volt_raw: eemCurVoltRaw,
+        offset_raw: eemOffsetRaw,
+        clamp_raw: eemClampRaw,
+        eem_disable_raw: sim.eemLoaded ? 'eemsn_disable:0' : '',
+        eem_sn_disable_raw: sim.eemLoaded ? 'sn_disable:0' : '',
+        saved_offsets: sim.eemOffset.map(String),
+        saved_clamps: sim.eemClamp.map(String)
+      },
+      gpu: {
+        available: true,
+        has_oc: true,
+        volt_offset_steps: String(sim.gpuSteps),
+        oc_khz: String(sim.gpuOcKhz),
+        oc_uv: String(sim.gpuOcUv),
+        min_steps: -20,
+        max_steps: 32,
+        step_mv: 6.25,
+        max_khz: 2000000,
+        max_uv: 1100000,
+        oc_status_raw: gpuStatusRaw,
+        gpufreq_status_raw: gpufreqStatusRaw,
+        opp_table_raw: gpuOppRaw,
+        limit_table_raw: limitTableRaw,
+        gpu_clock_raw: String(Math.round(gpuTopKhz / 1000))
+      },
+      thermal: {
+        ttj_floor_available: true,
+        ttj_floor_mc: String(sim.ttjFloorMc),
+        gpu_ceiling_available: true,
+        gpu_ceiling_mc: String(sim.gpuCeilMc),
+        cpu_ceiling_available: sim.cpuLimitLoaded,
+        cpu_ceiling_mc: sim.cpuLimitLoaded ? String(sim.cpuCeilMc) : '',
+        soc_max_mc: String(socMc),
+        ttj: `${effTtj}, ${effTtj}, ${effTtj}`,
+        max_ttj: '95000, 95000, 95000',
+        min_ttj: String(Math.max(63000, sim.ttjFloorMc || 0)),
+        cpu_info: `0,0,0,${littleEffKhz},${bigEffKhz},0,${littleEffKhz},2100000,0,${socMc - 1800},${socMc},0`,
+        gpu_info: `${socMc - 3200},${gpuTopKhz},${gpuTopKhz}`,
+        is_cpu_limit: socMc >= (sim.ttjFloorMc || 85000) ? '1' : '0',
+        is_gpu_limit: socMc >= (sim.gpuCeilMc || 85000) ? '1' : '0',
+        cpu_temp: cpuTemps.join(','),
+        target_tpcb: '45000',
+        maintain: {
+          enabled: sim.maintainEnabled,
+          running: sim.maintainEnabled,
+          pid: sim.maintainEnabled ? '4182' : '',
+          interval: String(sim.maintainInterval),
+          safety_cutoff_mc: String(sim.safetyCutoffMc),
+          state: `time=12:04:${String(sim.tick % 60).padStart(2, '0')} soc_mc=${socMc} action=ok`
+        },
+        zones: [
+          { zone: 'thermal_zone0', type: 'soc_max', temp_mc: socMc },
+          { zone: 'thermal_zone1', type: 'cpu_big_0', temp_mc: socMc - 200 },
+          { zone: 'thermal_zone2', type: 'cpu_little_0', temp_mc: socMc - 1900 },
+          { zone: 'thermal_zone3', type: 'gpu_core', temp_mc: socMc - 3200 },
+          { zone: 'thermal_zone4', type: 'ap_ntc', temp_mc: 36400 + Math.round(wave / 6) },
+          { zone: 'thermal_zone5', type: 'battery', temp_mc: 33200 }
+        ]
+      },
+      network: {
+        tcp_congestion: sim.tcpCong,
+        tcp_available: 'reno cubic bbr',
+        default_qdisc: sim.qdisc,
+        tcp_fastopen: sim.tfo,
+        tcp_ecn: sim.ecn,
+        tcp_mtu_probing: sim.mtuProbe,
+        tcp_slow_start_after_idle: sim.ssai,
+        tcp_tw_reuse: sim.twReuse,
+        tcp_rmem: '4096\t131072\t6291456',
+        tcp_wmem: '4096\t16384\t4194304'
+      },
+      vm: {
+        swappiness: String(sim.swappiness),
+        page_cluster: String(sim.pageCluster),
+        dirty_background_ratio: String(sim.dirtyBg),
+        dirty_ratio: String(sim.dirtyRatio),
+        vfs_cache_pressure: String(sim.vfsPressure),
+        defaults: { swappiness: 100, page_cluster: 0, dirty_background_ratio: 5, dirty_ratio: 15 },
+        mem_total_kb: '3742848',
+        mem_avail_kb: String(1684200 + (sim.tick % 5) * 18000),
+        swap_total_kb: '4194304',
+        swap_free_kb: String(3142000 - (sim.tick % 4) * 12000),
+        zram_comp: 'lzo-rle [lz4] lz4hc'
+      },
+      config: {
+        apply_safe_on_boot: sim.safeBoot,
+        apply_oc_on_boot: sim.ocBoot,
+        boot_guard_count: sim.bootGuard,
+        boot_notice: sim.bootGuard >= 2 ? 'Boot guard triggered (2 incomplete boots). Skipped OC/voltage/EEM.' : '',
+        saved: {
+          apply_safe_on_boot: sim.safeBoot ? '1' : '0',
+          apply_oc_on_boot: sim.ocBoot ? '1' : '0',
+          cpu_little_khz: String(sim.littleKhz),
+          cpu_big_khz: String(sim.bigKhz),
+          cpu_little_uv: String(sim.littleUv),
+          cpu_big_uv: String(sim.bigUv),
+          cpu_oc_check: sim.cpuCheck,
+          eem_offset_0: String(sim.eemOffset[0]),
+          eem_offset_1: String(sim.eemOffset[1]),
+          gpu_volt_steps: String(sim.gpuSteps),
+          gpu_oc_khz: String(sim.gpuOcKhz),
+          gpu_oc_uv: String(sim.gpuOcUv),
+          ttj_floor_mc: String(sim.ttjFloorMc),
+          gpu_thermal_ceiling_mc: String(sim.gpuCeilMc),
+          cpu_thermal_ceiling_mc: String(sim.cpuCeilMc),
+          thermal_maintain_enabled: sim.maintainEnabled ? '1' : '0',
+          thermal_maintain_interval: String(sim.maintainInterval),
+          thermal_safety_cutoff_mc: String(sim.safetyCutoffMc),
+          tcp_congestion: sim.tcpCong,
+          tcp_qdisc: sim.qdisc,
+          tcp_fastopen: sim.tfo,
+          tcp_ecn: sim.ecn,
+          tcp_mtu_probing: sim.mtuProbe,
+          tcp_slow_start_after_idle: sim.ssai,
+          tcp_tw_reuse: sim.twReuse,
+          vm_swappiness: String(sim.swappiness),
+          vm_page_cluster: String(sim.pageCluster),
+          vm_dirty_background_ratio: String(sim.dirtyBg),
+          vm_dirty_ratio: String(sim.dirtyRatio),
+          vm_vfs_cache_pressure: String(sim.vfsPressure),
+          io_scheduler: sim.ioSched,
+          io_read_ahead_kb: String(sim.ioReadAhead),
+          cpu_gov_0: sim.gov0,
+          cpu_gov_6: sim.gov6
+        }
+      }
+    };
+  }
+
+  function simExec(cmd, args) {
+    const [a0, a1, a2] = args;
+    switch (cmd) {
+      case 'status':
+        return buildSimStatus();
+      case 'set-cpu-oc': {
+        const n = Number(a1);
+        if (a0 === 'little_khz') {
+          if (n !== 0 && (n < 2000000 || n > 3500000)) return { ok: false, code: 34, message: 'Out of range (0 or 2000000..3500000 kHz).' };
+          sim.littleKhz = n;
+          sim.cpuLog.push(`0 s ago: little: top row set to ${n || 2000000} kHz`);
+        } else if (a0 === 'big_khz') {
+          if (n !== 0 && (n < 2200000 || n > 3500000)) return { ok: false, code: 34, message: 'Out of range (0 or 2200000..3500000 kHz).' };
+          sim.bigKhz = n;
+          sim.cpuLog.push(`0 s ago: big: top row set to ${n || 2200000} kHz`);
+        } else if (a0 === 'little_uv') sim.littleUv = n;
+        else if (a0 === 'big_uv') sim.bigUv = n;
+        else if (a0 === 'check') sim.cpuCheck = a1 === 'Y' ? 'Y' : 'N';
+        return { ok: true, target: `cpu_oc.${a0}`, applied: String(a1), code: 0, message: `Simulated cpu_oc.${a0}=${a1}` };
+      }
+      case 'set-eem': {
+        if (!sim.eemLoaded) return { ok: false, code: 127, message: 'Node not present: /proc/eem (cpuhvfs.ko not loaded)' };
+        const bank = Number(a1), steps = Number(a2);
+        if (steps < -30 || steps > 70) return { ok: false, code: 22, message: 'Steps out of kernel range (-30..70).' };
+        if (a0 === 'offset') sim.eemOffset[bank] = steps;
+        else sim.eemClamp[bank] = steps;
+        const note = steps > 30 ? ' (preview caps simulated hw_offset at 30 to illustrate MCUPM check)' : '';
+        return { ok: true, target: `eem.${a0}.${bank}`, applied: String(steps), code: 0, message: `Simulated bank ${bank} ${a0}=${steps} steps${note}` };
+      }
+      case 'set-gpu': {
+        const n = Number(a1);
+        if (a0 === 'volt_offset_steps') sim.gpuSteps = n;
+        else if (a0 === 'oc_khz') sim.gpuOcKhz = n;
+        else if (a0 === 'oc_uv') sim.gpuOcUv = n;
+        return { ok: true, target: `gpu.${a0}`, applied: String(a1), code: 0, message: `Simulated gpu.${a0}=${a1}` };
+      }
+      case 'set-thermal': {
+        const n = Number(a1);
+        if (a0 === 'ttj_floor_mc') sim.ttjFloorMc = n;
+        else if (a0 === 'gpu_ceiling_mc') sim.gpuCeilMc = n;
+        else if (a0 === 'cpu_ceiling_mc') {
+          if (!sim.cpuLimitLoaded) return { ok: false, code: 127, message: 'cpufreq_limit.ko not loaded.' };
+          sim.cpuCeilMc = n;
+        }
+        return { ok: true, target: `thermal.${a0}`, applied: String(a1), code: 0, message: `Simulated thermal.${a0}=${a1}` };
+      }
+      case 'set-net': {
+        if (a0 === 'tcp_congestion') sim.tcpCong = a1;
+        else if (a0 === 'default_qdisc') sim.qdisc = a1;
+        else if (a0 === 'tcp_fastopen') sim.tfo = a1;
+        else if (a0 === 'tcp_ecn') sim.ecn = a1;
+        else if (a0 === 'tcp_mtu_probing') sim.mtuProbe = a1;
+        else if (a0 === 'tcp_slow_start_after_idle') sim.ssai = a1;
+        else if (a0 === 'tcp_tw_reuse') sim.twReuse = a1;
+        return { ok: true, target: `net.${a0}`, applied: String(a1), code: 0, message: `Simulated net.${a0}=${a1}` };
+      }
+      case 'set-vm': {
+        const n = Number(a1);
+        if (a0 === 'swappiness') sim.swappiness = n;
+        else if (a0 === 'page_cluster') sim.pageCluster = n;
+        else if (a0 === 'dirty_background_ratio') sim.dirtyBg = n;
+        else if (a0 === 'dirty_ratio') sim.dirtyRatio = n;
+        else if (a0 === 'vfs_cache_pressure') sim.vfsPressure = n;
+        return { ok: true, target: `vm.${a0}`, applied: String(a1), code: 0, message: `Simulated vm.${a0}=${a1}` };
+      }
+      case 'set-gov': {
+        if (String(a0) === '0') sim.gov0 = a1;
+        else if (String(a0) === '6') sim.gov6 = a1;
+        return { ok: true, target: `cpufreq.gov.${a0}`, applied: a1, code: 0, message: `Simulated policy${a0} governor=${a1}` };
+      }
+      case 'set-io': {
+        if (a0 === 'scheduler') sim.ioSched = a1;
+        else if (a0 === 'read_ahead_kb') sim.ioReadAhead = Number(a1);
+        return { ok: true, target: `io.${a0}`, applied: String(a1), code: 0, message: `Simulated mmcblk0 ${a0}=${a1}` };
+      }
+      case 'drop-caches':
+        return { ok: true, target: 'vm.drop_caches', applied: 'freed_318MB', code: 0, message: 'Caches dropped (preview). Available RAM delta: +318 MB.' };
+      case 'diag-report': {
+        const s = buildSimStatus();
+        return {
+          ok: true,
+          report: [
+            '=== HeliosKernel Diagnostic Bundle (Preview) ===',
+            `Kernel: ${s.device.kernel}`,
+            `Model: ${s.device.model} (${s.device.device})`,
+            `TCP/QDisc: ${s.network.tcp_congestion} / ${s.network.default_qdisc}`,
+            `Thermal: ttj=${s.thermal.ttj_floor_mc} gpu=${s.thermal.gpu_ceiling_mc} cpu=${s.thermal.cpu_ceiling_mc || 'N/A'}`,
+            '--- helioz_cpu_oc/status ---',
+            s.cpu_oc.status_raw,
+            '--- mtk_gpufreq_mt6789/oc_status ---',
+            s.gpu.oc_status_raw,
+            '--- /proc/eem ---',
+            s.eem.available ? `${s.eem.cur_volt_raw}\n${s.eem.offset_raw}\n${s.eem.clamp_raw}` : 'N/A (cpuhvfs.ko not loaded)'
+          ].join('\n')
+        };
+      }
+      case 'dmesg-filter':
+        return {
+          ok: true,
+          log: [
+            '[    4.182] helioz_cpu_oc: little (cpu 0-5) stock 2000000 kHz, big (cpu 6-7) stock 2200000 kHz',
+            '[   12.044] gpufreq: volt_offset_steps=0 oc_khz=0 oc_uv=0, top row: 1100000 KHz, Vgpu: 85625',
+            '[   14.891] [thermal_ttj] ttj_floor_mc=85000 (cpu=85000 gpu=85000 min=85000)',
+            '[   15.020] GPU thermal gate bypass=1 (soc_max=48500 mC, ret=0, ceiling=85000 mC)',
+            sim.eemLoaded ? '[   16.310] eem_offset bank=0 offset=0 ipi_ret=0' : '[   16.310] cpuhvfs: module not loaded (cpudvfs lite active)'
+          ].join('\n')
+        };
+      case 'set-config': {
+        if (a0 === 'apply_safe_on_boot') sim.safeBoot = a1 === '1';
+        else if (a0 === 'apply_oc_on_boot') sim.ocBoot = a1 === '1';
+        else if (a0 === 'thermal_maintain_enabled') {
+          sim.maintainEnabled = a1 === '1';
+          sim.daemonLog.push(`[preview] Daemon ${sim.maintainEnabled ? 'started' : 'stopped'}`);
+        } else if (a0 === 'thermal_maintain_interval') sim.maintainInterval = Number(a1);
+        else if (a0 === 'thermal_safety_cutoff_mc') sim.safetyCutoffMc = Number(a1);
+        return { ok: true, target: `config.${a0}`, applied: String(a1), code: 0, message: `Saved ${a0}=${a1}` };
+      }
+      case 'restore-vm':
+        sim.swappiness = 100; sim.pageCluster = 0; sim.dirtyBg = 5; sim.dirtyRatio = 15;
+        return { ok: true, message: 'Restored HeliosKernel 4GB VM defaults (100/0/5/15).' };
+      case 'reset-boot-guard':
+        sim.bootGuard = 0;
+        return { ok: true, message: 'Boot guard counter reset.' };
+      case 'reset-stock':
+        sim.littleKhz = 0; sim.bigKhz = 0; sim.littleUv = 0; sim.bigUv = 0; sim.cpuCheck = 'Y';
+        sim.eemOffset = [0, 0, 0, 0]; sim.eemClamp = [0, 0, 0, 0];
+        sim.gpuSteps = 0; sim.gpuOcKhz = 0; sim.gpuOcUv = 0;
+        sim.ttjFloorMc = 0; sim.gpuCeilMc = 0; sim.cpuCeilMc = 0;
+        sim.maintainEnabled = false; sim.ocBoot = false;
+        return { ok: true, message: 'All CPU/GPU/EEM/thermal nodes reset to stock (0).' };
+      case 'daemon-tick':
+        sim.daemonLog.push(`[preview] Tick ok (ttj=${sim.ttjFloorMc}, gpu_ceil=${sim.gpuCeilMc})`);
+        return { ok: true, message: 'Tick complete.' };
+      case 'daemon-log':
+        return { ok: true, log: sim.daemonLog.slice(-20).join('\n') };
+      case 'export-config':
+        return buildSimStatus().config;
+      default:
+        return { ok: false, message: `Unknown preview command: ${cmd}` };
+    }
+  }
+
+  async function call(cmd, ...args) {
+    if (!hasKsu()) {
+      return simExec(cmd, args);
+    }
+    const line = ['/system/bin/sh', shellQuote(HELIOS_CTL), shellQuote(cmd), ...args.map(shellQuote)].join(' ');
+    const res = await execRaw(line);
+    const text = (res.stdout || '').trim();
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      return {
+        ok: false,
+        code: res.errno || 1,
+        message: text || res.stderr || 'Failed to parse heliosctl JSON output'
+      };
+    }
+  }
+
+  function toast(msg) {
+    if (hasKsu() && typeof global.ksu.toast === 'function') {
+      try { global.ksu.toast(String(msg)); } catch (_) {}
+    }
+  }
+
+  global.HeliosBridge = {
+    isRootLive: hasKsu,
+    call,
+    toast,
+    setSimFlags(opts) {
+      if (typeof opts.eemLoaded === 'boolean') sim.eemLoaded = opts.eemLoaded;
+      if (typeof opts.cpuLimitLoaded === 'boolean') sim.cpuLimitLoaded = opts.cpuLimitLoaded;
+    }
+  };
+})(window);

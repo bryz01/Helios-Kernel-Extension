@@ -1,0 +1,952 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>Helios Kernel Extension</title>
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Full-bleed live blurred artwork backdrop -->
+  <div class="ambient-bg" id="ambientBg" aria-hidden="true">
+    <div class="ambient-img" id="ambientImg"></div>
+    <div class="ambient-vignette"></div>
+    <div class="ambient-orbs">
+      <span class="orb orb-1"></span>
+      <span class="orb orb-2"></span>
+      <span class="orb orb-3"></span>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Sidebar (desktop) / Frosted Bottom Nav (mobile) -->
+    <nav class="nav-rail" aria-label="Primary navigation">
+      <div class="nav-brand">
+        <img src="icon.svg" alt="Helios" class="brand-logo" width="34" height="34">
+        <div class="brand-text">
+          <span class="brand-name">HELIOS</span>
+          <span class="brand-sub">Kernel Extension</span>
+        </div>
+      </div>
+      <div class="nav-items">
+        <button class="nav-item active" data-tab="overview" aria-label="Overview">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>Home</span>
+        </button>
+        <button class="nav-item" data-tab="cpu" aria-label="CPU OC and Voltage">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>
+          <span>CPU</span>
+        </button>
+        <button class="nav-item" data-tab="eem" aria-label="EEM Steps and Info">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8z"/></svg>
+          <span>EEM</span>
+        </button>
+        <button class="nav-item" data-tab="gpu" aria-label="GPU Voltage and OC">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="9" cy="12" r="2.5"/><path d="M15 10h4M15 14h4"/></svg>
+          <span>GPU</span>
+        </button>
+        <button class="nav-item" data-tab="thermal" aria-label="Thermal Control">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg>
+          <span>Therm</span>
+        </button>
+        <button class="nav-item" data-tab="network" aria-label="TCP, IO and VM">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
+          <span>Net/IO</span>
+        </button>
+      </div>
+      <div class="nav-footer">
+        <button class="nav-item" data-tab="settings" aria-label="Boot, Visuals and Diagnostics">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Config</span>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Main area -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <img src="icon.svg" alt="" class="mobile-logo" width="28" height="28">
+          <div>
+            <h1 id="pageTitle">Overview</h1>
+            <p id="pageSub" class="topbar-sub">SM-A075F · MT6789 · HeliosKernel</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="modeBadge" class="pill pill-muted"><i class="live-dot"></i>Connecting</span>
+          <button id="btnRefresh" class="icon-btn" title="Refresh telemetry" aria-label="Refresh">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          </button>
+          <button id="btnTheme" class="icon-btn" title="Toggle theme" aria-label="Toggle theme">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
+          </button>
+          <button class="icon-btn mobile-settings-btn" data-tab-jump="settings" title="Config, Visuals & Diagnostics" aria-label="Config and Settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Preview mode notice -->
+      <div id="previewBanner" class="banner banner-amber glass hidden">
+        <div>
+          <strong>Preview Mode</strong> — No KernelSU/BakaSU <code>window.ksu</code> bridge detected. Showing interactive simulated HeliosKernel A075F data.
+        </div>
+        <div class="banner-actions">
+          <label class="mini-toggle" title="Simulate cpuhvfs.ko missing">
+            <input type="checkbox" id="simToggleEem" checked>
+            <span>cpuhvfs.ko</span>
+          </label>
+          <label class="mini-toggle" title="Simulate cpufreq_limit.ko loaded">
+            <input type="checkbox" id="simToggleCpuLimit">
+            <span>cpufreq_limit.ko</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Boot guard warning banner -->
+      <div id="bootNoticeBanner" class="banner banner-danger glass hidden">
+        <div>
+          <strong>Boot Guard Activated:</strong> <span id="bootNoticeText"></span>
+        </div>
+        <button id="btnClearBootGuardBanner" class="btn btn-sm btn-ghost">Reset Guard</button>
+      </div>
+
+      <main class="content">
+        <!-- ================= OVERVIEW TAB ================= -->
+        <section id="tab-overview" class="tab-panel active">
+          <!-- CINEMATIC HERO SHOWCASE CARD -->
+          <div class="hero-banner glass-tilt" id="heroBanner">
+            <div class="hero-media" id="heroMedia">
+              <img src="hero.jpg" alt="Helios Kernel Artwork" class="hero-photo" id="heroPhoto">
+              <canvas id="heroFxCanvas" class="hero-canvas" aria-hidden="true"></canvas>
+              <div class="hero-scrim"></div>
+            </div>
+            <div class="hero-overlay">
+              <div class="hero-top-row">
+                <span class="pill pill-crimson glass-chip"><i class="live-dot live-dot-crimson"></i><span id="heroKernelTag">5.10.233-HeliosKernel</span></span>
+                <span class="pill pill-amber glass-chip" id="heroTempTag">-- °C</span>
+              </div>
+              <div class="hero-bottom-row">
+                <div class="hero-headline">
+                  <h2 class="hero-title">HELIOS<span>COMMAND</span></h2>
+                  <p class="hero-desc" id="heroSubtitle">MT6789 · Live CPU/GPU Voltage, EEM Steps, Thermal Floor &amp; TCP Engine</p>
+                </div>
+                <div class="hero-mode-bar">
+                  <button class="hero-mode-btn" data-preset="stock">Stock</button>
+                  <button class="hero-mode-btn" data-preset="cool">Cool</button>
+                  <button class="hero-mode-btn active-glow" data-preset="helios">Helios</button>
+                  <button class="hero-mode-btn" data-preset="perf">Bench</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="overviewHero" class="hero-grid"></div>
+
+          <div class="grid-2">
+            <div class="card glass-tilt">
+              <div class="card-head">
+                <h2>Live SoC Temperature Trend</h2>
+                <span id="overviewSocLabel" class="mono text-amber">-- °C</span>
+              </div>
+              <div id="overviewTempChart" class="chart-box"></div>
+              <div class="kv-row compact" id="overviewLimitRow"></div>
+            </div>
+
+            <div class="card glass-tilt">
+              <div class="card-head">
+                <div>
+                  <h2>Battery &amp; Power Telemetry</h2>
+                  <span class="muted small">Essential while testing OC / UV &amp; thermals</span>
+                </div>
+                <span id="battStatusPill" class="pill pill-emerald">--</span>
+              </div>
+              <div id="batteryStats" class="kv-grid"></div>
+              <div id="battBar" class="bars-stack"></div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card glass-tilt">
+              <div class="card-head">
+                <h2>Kernel Interface Matrix</h2>
+                <span id="matrixSummary" class="pill pill-emerald">0/5 active</span>
+              </div>
+              <div id="featureMatrix" class="matrix-list"></div>
+            </div>
+            <div class="card glass-tilt">
+              <div class="card-head">
+                <div>
+                  <h2>Device &amp; Memory Snapshot</h2>
+                  <span class="muted small" id="loadavgTag">Load: --</span>
+                </div>
+                <div class="inline-actions">
+                  <button id="btnQuickDropCaches" class="btn btn-sm btn-ghost">Free RAM</button>
+                  <span id="selinuxBadge" class="pill pill-muted">--</span>
+                </div>
+              </div>
+              <div id="deviceSnapshot" class="kv-grid"></div>
+              <div id="memBars" class="bars-stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= CPU TAB ================= -->
+        <section id="tab-cpu" class="tab-panel">
+          <div id="cpuUnavailable" class="banner banner-amber glass hidden">
+            <strong>helioz_cpu_oc not detected.</strong> Flash the HeliosKernel image (built with <code>CONFIG_HELIOZ_CPU_OC=y</code>) to unlock live CPU top-row frequency &amp; voltage tuning.
+          </div>
+
+          <!-- NEW: Live CPU Governors & Scaling Monitor -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Live Cluster Frequencies &amp; Governors</h2>
+                <p class="muted small">Read from <code>/sys/devices/system/cpu/cpufreq/policy*</code> — switch governors live (e.g. lock <code>performance</code> during OC stress tests).</p>
+              </div>
+              <span id="cpuLoadBadge" class="pill pill-cyan">Load: --</span>
+            </div>
+            <div id="cpuPolicyCards" class="grid-2"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Clock Guard &amp; Safety Monitor</h2>
+                <p class="muted small">Measures actual core speed on top row once per second and rolls back to stock if MCUPM firmware throttles below +2% or a limit blocks it.</p>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cpuCheckToggle" checked>
+                <span class="slider-switch"></span>
+              </label>
+            </div>
+            <div class="info-chips" id="cpuErrorLegend">
+              <span class="chip"><code>-34 ERANGE</code> above max / below stock</span>
+              <span class="chip"><code>-16 EBUSY</code> stuck on row 0 / suspend</span>
+              <span class="chip"><code>-121 EREMOTEIO</code> cores missed clock</span>
+              <span class="chip"><code>-11 EAGAIN</code> limit blocking OC</span>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <!-- LITTLE CLUSTER -->
+            <div class="card" id="cpuLittleCard">
+              <div class="card-head">
+                <div>
+                  <h2>Little Cluster · Cortex-A55</h2>
+                  <span class="muted small">cpu0–5 · Stock 2000 MHz · vproc11</span>
+                </div>
+                <span id="littleStatePill" class="pill pill-cyan">Stock</span>
+              </div>
+              <div id="littleTelemetry" class="telemetry-strip"></div>
+
+              <div class="control-group">
+                <div class="control-label">
+                  <span>Top-Row Frequency (<code>little_khz</code>)</span>
+                  <strong id="littleKhzReadout" class="mono text-cyan">0 (Stock)</strong>
+                </div>
+                <input type="range" id="littleKhzSlider" min="1900" max="3500" step="25" value="2000">
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="little_khz:-100000">-100 MHz</button>
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="little_khz:0">Stock (0)</button>
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="little_khz:100000">+100 MHz</button>
+                  <button class="btn btn-sm btn-primary" id="btnApplyLittleKhz">Apply</button>
+                </div>
+                <div id="littleKhzWarn" class="inline-warn hidden">Above 2500 MHz is beyond typical published MT6789 overclocks. Step up +100 MHz and test under load.</div>
+              </div>
+
+              <div class="control-group">
+                <div class="control-label">
+                  <span>Top-Row Voltage Floor (<code>little_uv</code>)</span>
+                  <strong id="littleUvReadout" class="mono text-amber">0 (Auto)</strong>
+                </div>
+                <input type="range" id="littleUvSlider" min="812500" max="1200000" step="6250" value="812500">
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="little_uv:-6250">-6.25 mV</button>
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="little_uv:0">Auto (0)</button>
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="little_uv:6250">+6.25 mV</button>
+                  <button class="btn btn-sm btn-primary" id="btnApplyLittleUv">Apply</button>
+                </div>
+                <p class="muted tiny" id="littleUvRange">Raises row 0 only. Verify via vproc11 readback.</p>
+              </div>
+              <details class="details-box">
+                <summary>Little OPP Voltage Table &amp; Firmware Counters</summary>
+                <div id="littleDetails" class="details-body"></div>
+              </details>
+            </div>
+
+            <!-- BIG CLUSTER -->
+            <div class="card" id="cpuBigCard">
+              <div class="card-head">
+                <div>
+                  <h2>Big Cluster · Cortex-A76</h2>
+                  <span class="muted small">cpu6–7 · Stock 2200 MHz · vproc12</span>
+                </div>
+                <span id="bigStatePill" class="pill pill-amber">Stock</span>
+              </div>
+              <div id="bigTelemetry" class="telemetry-strip"></div>
+
+              <div class="control-group">
+                <div class="control-label">
+                  <span>Top-Row Frequency (<code>big_khz</code>)</span>
+                  <strong id="bigKhzReadout" class="mono text-amber">0 (Stock)</strong>
+                </div>
+                <input type="range" id="bigKhzSlider" min="2100" max="3500" step="25" value="2200">
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="big_khz:-100000">-100 MHz</button>
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="big_khz:0">Stock (0)</button>
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="big_khz:100000">+100 MHz</button>
+                  <button class="btn btn-sm btn-primary" id="btnApplyBigKhz">Apply</button>
+                </div>
+                <div id="bigKhzWarn" class="inline-warn hidden">Above 2500 MHz is beyond typical published MT6789 overclocks. Step up +100 MHz and test under load.</div>
+              </div>
+
+              <div class="control-group">
+                <div class="control-label">
+                  <span>Top-Row Voltage Floor (<code>big_uv</code>)</span>
+                  <strong id="bigUvReadout" class="mono text-amber">0 (Auto)</strong>
+                </div>
+                <input type="range" id="bigUvSlider" min="762500" max="1200000" step="6250" value="762500">
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="big_uv:-6250">-6.25 mV</button>
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="big_uv:0">Auto (0)</button>
+                  <button class="btn btn-sm btn-ghost" data-cpu-step="big_uv:6250">+6.25 mV</button>
+                  <button class="btn btn-sm btn-primary" id="btnApplyBigUv">Apply</button>
+                </div>
+                <p class="muted tiny" id="bigUvRange">Raises row 0 only (not lower OPPs).</p>
+              </div>
+              <details class="details-box">
+                <summary>Big OPP Voltage Table &amp; Firmware Counters</summary>
+                <div id="bigDetails" class="details-body"></div>
+              </details>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>CPU OC Kernel Ring Buffer (<code>log</code>)</h2>
+              <span class="muted small">Newest 16 events kept across dmesg wraps</span>
+            </div>
+            <pre id="cpuOcLog" class="code-box">Waiting for data…</pre>
+          </div>
+        </section>
+
+        <!-- ================= EEM TAB ================= -->
+        <section id="tab-eem" class="tab-panel">
+          <div id="eemUnavailable" class="card banner-card hidden">
+            <div class="card-head">
+              <h2>/proc/eem Not Present</h2>
+              <span class="pill pill-danger">cpuhvfs.ko missing</span>
+            </div>
+            <p class="muted">Stock Galaxy A07 (A075F) firmware ships <code>cpudvfs.ko</code> (lite variant) instead of <code>cpuhvfs.ko</code>. HeliosKernel builds <code>cpuhvfs.ko</code> with the expanded <strong>-30..+70</strong> step range, so you can load it manually or add it to <code>vendor_dlkm</code>:</p>
+            <pre class="code-box">tools/vendor_modules.py swap vendor_dlkm.img --other vendor_boot.img \
+  mtk_gpufreq_mt6789 thermal_interface mtk_pbm ccci_md_all \
+  --add cpuhvfs</pre>
+            <p class="muted tiny">After rebooting with the updated <code>vendor_dlkm</code> (or running <code>insmod cpuhvfs.ko</code>), refresh this tab to tune <code>eem_offset</code> and <code>eem_setclamp</code> live.</p>
+          </div>
+
+          <div class="card" id="eemTopBar">
+            <div class="card-head">
+              <div>
+                <h2>EEM Live Control (<code>cpuhvfs.ko</code>)</h2>
+                <p class="muted small">Always reads <code>eem_cur_volt</code> first to trigger MCUPM refresh before showing <code>hw_offset</code> / <code>hw_clamp</code>.</p>
+              </div>
+              <div class="inline-actions">
+                <span id="eemStatusBadges" class="inline-actions"></span>
+                <button id="btnRefreshEem" class="btn btn-sm btn-primary">Refresh MCUPM</button>
+              </div>
+            </div>
+            <div id="eemBankSelector" class="chip-tabs"></div>
+          </div>
+
+          <div id="eemBankCards" class="grid-2"></div>
+
+          <div class="card" id="eemTableCard">
+            <div class="card-head">
+              <div>
+                <h2>EEM DVFS Voltage Table (<code>eem_cur_volt</code>)</h2>
+                <p class="muted small">Raw hex codes reported by MCUPM alongside live <code>helioz_cpu_oc</code> µV/mV readback when available.</p>
+              </div>
+              <span id="eemIpiBadge" class="pill pill-muted">ipi_ret: --</span>
+            </div>
+            <div id="eemDvfsTables"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2>EEM Steps &amp; Power (P ∝ V²) Estimator</h2>
+                <span class="pill pill-amber">6.25 mV / step</span>
+              </div>
+              <p class="muted small">At a fixed frequency, dynamic power scales with voltage squared. Raising voltage across every OPP via <code>eem_offset</code> increases heat even on throttled rows.</p>
+              <div class="control-group">
+                <div class="control-label">
+                  <span>Baseline Voltage</span>
+                  <strong id="calcBaseUv" class="mono">812.50 mV</strong>
+                </div>
+                <select id="calcBaseSelect" class="select-input">
+                  <option value="812.5">812.50 mV — Little (A55) stock row 0</option>
+                  <option value="762.5">762.50 mV — Big (A76) stock row 0</option>
+                  <option value="900.0">900.00 mV — GPU stock sign-off</option>
+                  <option value="650.0">650.00 mV — Mid OPP typical</option>
+                </select>
+              </div>
+              <div class="control-group">
+                <div class="control-label">
+                  <span>Simulated Offset Steps</span>
+                  <strong id="calcStepsLabel" class="mono text-amber">0 (0.00 mV)</strong>
+                </div>
+                <input type="range" id="calcStepsSlider" min="-30" max="70" step="1" value="0">
+              </div>
+              <div class="calc-result" id="calcResult"></div>
+              <div class="step-ref-grid">
+                <div><span>-30 steps</span><strong class="text-emerald">-187.50 mV</strong></div>
+                <div><span>-10 steps</span><strong class="text-emerald">-62.50 mV</strong></div>
+                <div><span>0 steps</span><strong>0.00 mV (Stock)</strong></div>
+                <div><span>+16 steps</span><strong class="text-amber">+100.00 mV</strong></div>
+                <div><span>+30 steps (MTK max)</span><strong class="text-amber">+187.50 mV</strong></div>
+                <div><span>+70 steps (Helios max)</span><strong class="text-danger">+437.50 mV</strong></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Understanding EEM on MT6789</h2>
+                <span class="pill pill-cyan">Reference</span>
+              </div>
+              <div class="info-list">
+                <div class="info-item">
+                  <strong>What is EEM / EEMSN?</strong>
+                  <p>MediaTek's Energy Efficient Margin (Smart Sensing) driver talks to MCUPM over IPI channel <code>CH_S_EEMSN</code> to trim per-bank CPU DVFS voltages dynamically.</p>
+                </div>
+                <div class="info-item">
+                  <strong>Bank Mapping (<code>NR_EEMSN_DET = 4</code>)</strong>
+                  <p>Bank <strong>0</strong> = <code>EEMSN_DET_L</code> (Little A55), Bank <strong>1</strong> = <code>EEMSN_DET_BL</code> (Big A76), Bank <strong>2</strong> = <code>DET_B</code>, Bank <strong>3</strong> = <code>DET_CCI</code>.</p>
+                </div>
+                <div class="info-item">
+                  <strong><code>eem_offset</code> vs <code>little_uv</code> / <code>big_uv</code></strong>
+                  <p><code>eem_offset</code> moves <em>every</em> OPP row of a cluster, whereas <code>little_uv</code>/<code>big_uv</code> raise only row 0.</p>
+                </div>
+                <div class="info-item">
+                  <strong><code>req_offset</code> vs <code>hw_offset</code> &amp; <code>ipi_ret</code></strong>
+                  <p>Kernel passes <strong>-30..+70</strong> steps to MCUPM; always confirm <code>hw_offset</code> and <code>table kHz/uV</code> after writing. <code>ipi_ret: 0</code> means success.</p>
+                </div>
+                <div class="info-item">
+                  <strong>What is <code>eem_setclamp</code>?</strong>
+                  <p>Per-bank clamp on the firmware's voltage adjustment (-30..+70 steps, 6.25 mV/step).</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= GPU TAB ================= -->
+        <section id="tab-gpu" class="tab-panel">
+          <div id="gpuUnavailable" class="banner banner-amber glass hidden">
+            <strong>Rebuilt <code>mtk_gpufreq_mt6789.ko</code> not detected.</strong> Stock vendor_dlkm module does not expose <code>volt_offset_steps</code> or <code>oc_khz</code>/<code>oc_uv</code>.
+          </div>
+
+          <div id="gpuRefusedBanner" class="banner banner-danger glass hidden"></div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Global GPU Voltage Offset</h2>
+                  <span class="muted small"><code>volt_offset_steps</code> · All 45 rows · Clamped 550–1100 mV</span>
+                </div>
+                <span id="gpuStepsPill" class="pill pill-emerald">0 steps</span>
+              </div>
+              <div class="control-group">
+                <div class="control-label">
+                  <span>Offset (-20 to +32 steps × 6.25 mV)</span>
+                  <strong id="gpuStepsReadout" class="mono text-emerald">0 (0.00 mV)</strong>
+                </div>
+                <input type="range" id="gpuStepsSlider" min="-20" max="32" step="1" value="0">
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-ghost" data-gpu-step="volt_offset_steps:-4">-25 mV</button>
+                  <button class="btn btn-sm btn-ghost" data-gpu-step="volt_offset_steps:-1">-6.25</button>
+                  <button class="btn btn-sm btn-ghost" data-gpu-step="volt_offset_steps:0">Stock (0)</button>
+                  <button class="btn btn-sm btn-ghost" data-gpu-step="volt_offset_steps:1">+6.25</button>
+                  <button class="btn btn-sm btn-primary" id="btnApplyGpuSteps">Apply</button>
+                </div>
+                <p class="muted tiny">Keeps AVS active and enforces MediaTek's <code>VSRAM - VGPU ≤ 200 mV</code> stepping rule automatically.</p>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>GPU Top-Row Overclock &amp; Voltage</h2>
+                  <span class="muted small">Row 0 only · Stock 1100 MHz · Accepted up to 2000 MHz / 1100 mV</span>
+                </div>
+                <span id="gpuPowerPill" class="pill pill-muted">GPU off</span>
+              </div>
+              <div class="control-group">
+                <div class="control-label">
+                  <span>Top-Row Frequency (<code>oc_khz</code>)</span>
+                  <strong id="gpuKhzReadout" class="mono text-cyan">0 (1100 MHz)</strong>
+                </div>
+                <input type="range" id="gpuKhzSlider" min="1100" max="2000" step="5" value="1100">
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-ghost" data-gpu-step="oc_khz:-25000">-25 MHz</button>
+                  <button class="btn btn-sm btn-ghost" data-gpu-step="oc_khz:0">Stock (0)</button>
+                  <button class="btn btn-sm btn-ghost" data-gpu-step="oc_khz:25000">+25 MHz</button>
+                  <button class="btn btn-sm btn-primary" id="btnApplyGpuKhz">Apply</button>
+                </div>
+                <div id="gpuKhzWarn" class="inline-warn hidden">Earlier validated branches topped out near 1209–1212 MHz @ 900 mV. Step +25 MHz at a time.</div>
+              </div>
+
+              <div class="control-group">
+                <div class="control-label">
+                  <span>Top-Row Voltage (<code>oc_uv</code>)</span>
+                  <strong id="gpuUvReadout" class="mono text-amber">0 (Row own)</strong>
+                </div>
+                <input type="range" id="gpuUvSlider" min="800000" max="1100000" step="6250" value="900000">
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-ghost" data-gpu-step="oc_uv:-25000">-25 mV</button>
+                  <button class="btn btn-sm btn-ghost" data-gpu-step="oc_uv:0">Auto (0)</button>
+                  <button class="btn btn-sm btn-ghost" data-gpu-step="oc_uv:900000">900 mV</button>
+                  <button class="btn btn-sm btn-primary" id="btnApplyGpuUv">Apply</button>
+                </div>
+                <p class="muted tiny" id="gpuUvRange">Power scales with f × V². 1300 MHz @ 1000 mV ≈ 1.5× heat of 1100 MHz @ 900 mV.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2>Live GPU Telemetry (<code>oc_status</code>)</h2>
+                <span id="gpuTopSharePill" class="pill pill-cyan">Top: --%</span>
+              </div>
+              <div id="gpuTelemetry" class="kv-grid"></div>
+              <div id="gpuUsageBar" class="bars-stack"></div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h2>Hardware &amp; Limiter Status</h2>
+                <span class="muted small"><code>/proc/gpufreqv2/gpufreq_status</code></span>
+              </div>
+              <div id="gpuHwStatus" class="kv-grid"></div>
+              <p class="muted tiny mt-sm">Avoid leaving <code>fix_custom_freq_volt</code> locked while tuning—it blocks <code>oc_*</code> writes with <code>-EBUSY</code>.</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>GPU Working OPP Table &amp; Limit Table</h2>
+              <div class="inline-actions">
+                <button class="btn btn-sm btn-ghost" id="btnToggleGpuOpp">Show OPP Table</button>
+                <button class="btn btn-sm btn-ghost" id="btnToggleGpuLim">Show Limiters</button>
+              </div>
+            </div>
+            <div id="gpuOppWrap" class="hidden"></div>
+            <div id="gpuLimWrap" class="hidden"></div>
+          </div>
+        </section>
+
+        <!-- ================= THERMAL TAB ================= -->
+        <section id="tab-thermal" class="tab-panel">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2>Live SoC Thermal Gauge</h2>
+                <div class="inline-actions">
+                  <span id="cpuLimitBadge" class="pill pill-emerald">CPU OK</span>
+                  <span id="gpuLimitBadge" class="pill pill-emerald">GPU OK</span>
+                </div>
+              </div>
+              <div class="gauge-layout">
+                <div id="thermalGauge"></div>
+                <div id="thermalReadouts" class="kv-grid compact"></div>
+              </div>
+              <div id="cpuCoreTempBars" class="core-bars"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Thermal Floor &amp; Ceilings</h2>
+                  <p class="muted small">Set to <code>0</code> for stock behavior, or <strong>60–95 °C</strong> (HeliosKernel default: 85 °C, 2 °C hysteresis).</p>
+                </div>
+              </div>
+
+              <div class="control-group">
+                <div class="control-label">
+                  <span>Thermal Floor (<code>ttj_floor_mc</code>)</span>
+                  <strong id="ttjFloorReadout" class="mono text-amber">85 °C</strong>
+                </div>
+                <input type="range" id="ttjFloorSlider" min="60" max="95" step="1" value="85">
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="ttj_floor_mc:0">Stock (0)</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="ttj_floor_mc:75000">75 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="ttj_floor_mc:85000">85 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="ttj_floor_mc:90000">90 °C</button>
+                  <button class="btn btn-sm btn-primary" id="btnApplyTtjFloor">Apply</button>
+                </div>
+                <p class="muted tiny" id="ttjFloorNote">Minimum target junction temperature clamping CATM CPU/GPU/APU TTJ and <code>min_ttj</code>.</p>
+              </div>
+
+              <div class="control-group">
+                <div class="control-label">
+                  <span>GPU Thermal Ceiling (<code>mtk_gpufreq_mt6789</code>)</span>
+                  <strong id="gpuCeilReadout" class="mono text-cyan">85 °C</strong>
+                </div>
+                <input type="range" id="gpuCeilSlider" min="60" max="95" step="1" value="85">
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="gpu_ceiling_mc:0">Stock (0)</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="gpu_ceiling_mc:75000">75 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="gpu_ceiling_mc:85000">85 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="gpu_ceiling_mc:90000">90 °C</button>
+                  <button class="btn btn-sm btn-primary" id="btnApplyGpuCeil">Apply</button>
+                </div>
+              </div>
+
+              <div class="control-group">
+                <div class="control-label">
+                  <span>CPU SSRM Ceiling (<code>cpufreq_limit</code>)</span>
+                  <strong id="cpuCeilReadout" class="mono text-emerald">85 °C</strong>
+                </div>
+                <input type="range" id="cpuCeilSlider" min="60" max="95" step="1" value="85">
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="cpu_ceiling_mc:0">Stock (0)</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="cpu_ceiling_mc:75000">75 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="cpu_ceiling_mc:85000">85 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="cpu_ceiling_mc:90000">90 °C</button>
+                  <button class="btn btn-sm btn-primary" id="btnApplyCpuCeil">Apply</button>
+                </div>
+                <p class="muted tiny" id="cpuCeilNote">Requires <code>cpufreq_limit.ko</code> (absent on stock A07 firmware).</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Thermal Maintain Daemon</h2>
+                  <p class="muted small">Lightweight POSIX watchdog re-applying drifted floor/ceiling values with optional overheat safety cutoff (2 °C hysteresis).</p>
+                </div>
+                <span id="daemonStatusPill" class="pill pill-muted">Stopped</span>
+              </div>
+              <div class="control-group row-between">
+                <span>Enable Maintain Daemon</span>
+                <label class="switch">
+                  <input type="checkbox" id="daemonEnableToggle">
+                  <span class="slider-switch"></span>
+                </label>
+              </div>
+              <div class="grid-2-tight">
+                <div class="control-group">
+                  <label class="control-label"><span>Poll Interval</span></label>
+                  <select id="daemonIntervalSelect" class="select-input">
+                    <option value="5">5 seconds</option>
+                    <option value="10">10 seconds</option>
+                    <option value="15" selected>15 seconds (recommended)</option>
+                    <option value="30">30 seconds</option>
+                    <option value="60">60 seconds</option>
+                  </select>
+                </div>
+                <div class="control-group">
+                  <label class="control-label"><span>Safety Cutoff (<code>soc_max</code>)</span></label>
+                  <select id="daemonCutoffSelect" class="select-input">
+                    <option value="0">Disabled</option>
+                    <option value="90000">90 °C → drop to stock</option>
+                    <option value="92000">92 °C → drop to stock</option>
+                    <option value="95000">95 °C → drop to stock</option>
+                    <option value="98000">98 °C → drop to stock</option>
+                  </select>
+                </div>
+              </div>
+              <div class="stepper-row">
+                <button class="btn btn-sm btn-primary" id="btnSaveDaemonCfg">Save Daemon Settings</button>
+                <button class="btn btn-sm btn-ghost" id="btnDaemonTick">Run Check Now</button>
+                <button class="btn btn-sm btn-ghost" id="btnViewDaemonLog">View Log</button>
+              </div>
+              <pre id="daemonLogBox" class="code-box hidden mt-sm"></pre>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Thermal Zones &amp; Firmware Info</h2>
+                <span class="muted small"><code>/sys/class/thermal</code></span>
+              </div>
+              <div id="thermalZonesList" class="zones-grid"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= NETWORK / IO / VM TAB ================= -->
+        <section id="tab-network" class="tab-panel">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>TCP Congestion Control</h2>
+                  <p class="muted small">HeliosKernel compiles <code>bbr</code> as default alongside <code>cubic</code> (and <code>reno</code>).</p>
+                </div>
+                <span id="tcpActivePill" class="pill pill-emerald">bbr</span>
+              </div>
+              <div id="tcpAlgoGrid" class="algo-grid"></div>
+              <div id="bbrHint" class="inline-note mt-sm hidden">Tip: BBR pairs best with the <code>fq</code> packet scheduler (<code>CONFIG_NET_SCH_FQ=y</code>).</div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Packet Scheduler (<code>default_qdisc</code>)</h2>
+                  <p class="muted small">Sets queuing discipline for newly created network interfaces.</p>
+                </div>
+                <span id="qdiscActivePill" class="pill pill-cyan">fq</span>
+              </div>
+              <div class="algo-grid" id="qdiscGrid">
+                <button class="algo-card" data-qdisc="fq"><strong>fq</strong><span>Fair Queue · Best pacing for BBR</span></button>
+                <button class="algo-card" data-qdisc="fq_codel"><strong>fq_codel</strong><span>Low-latency bufferbloat control</span></button>
+                <button class="algo-card" data-qdisc="pfifo_fast"><strong>pfifo_fast</strong><span>Linux legacy FIFO default</span></button>
+              </div>
+            </div>
+          </div>
+
+          <!-- NEW: Storage I/O Scheduler & Read-Ahead Card -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Storage I/O Scheduler &amp; Read-Ahead</h2>
+                <p class="muted small" id="ioDevLabel">Auto-detects primary block queue (<code>mmcblk0</code> / <code>sda</code> / <code>vda</code>)</p>
+              </div>
+              <span id="ioSchedPill" class="pill pill-cyan">--</span>
+            </div>
+            <div class="grid-2">
+              <div id="ioSchedGrid" class="algo-grid"></div>
+              <div class="control-group" style="margin-top:0;padding-top:0;border-top:0">
+                <div class="control-label">
+                  <span><code>read_ahead_kb</code> (64–2048 KB)</span>
+                  <strong id="ioRaVal" class="mono text-amber">512 KB</strong>
+                </div>
+                <input type="range" id="ioRaSlider" min="64" max="2048" step="64" value="512">
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-ghost" data-io-ra="128">128</button>
+                  <button class="btn btn-sm btn-ghost" data-io-ra="256">256</button>
+                  <button class="btn btn-sm btn-ghost" data-io-ra="512">512</button>
+                  <button class="btn btn-sm btn-ghost" data-io-ra="1024">1024</button>
+                  <button class="btn btn-sm btn-primary" id="btnApplyIoRa">Apply</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2>Advanced TCP Sysctls</h2>
+                <span class="muted small"><code>/proc/sys/net/ipv4</code></span>
+              </div>
+              <div class="sysctl-list">
+                <div class="sysctl-row">
+                  <div><strong>tcp_fastopen</strong><span class="muted tiny">0=off, 1=client, 2=server, 3=both</span></div>
+                  <select class="select-input compact-sel" data-net-sel="tcp_fastopen">
+                    <option value="0">0 (Off)</option><option value="1">1 (Client)</option><option value="2">2 (Server)</option><option value="3">3 (Client + Server)</option>
+                  </select>
+                </div>
+                <div class="sysctl-row">
+                  <div><strong>tcp_ecn</strong><span class="muted tiny">Explicit Congestion Notification</span></div>
+                  <select class="select-input compact-sel" data-net-sel="tcp_ecn">
+                    <option value="0">0 (Off)</option><option value="1">1 (In + Out)</option><option value="2">2 (Inbound only)</option>
+                  </select>
+                </div>
+                <div class="sysctl-row">
+                  <div><strong>tcp_mtu_probing</strong><span class="muted tiny">Path MTU black-hole recovery</span></div>
+                  <select class="select-input compact-sel" data-net-sel="tcp_mtu_probing">
+                    <option value="0">0 (Off)</option><option value="1">1 (On black hole)</option><option value="2">2 (Always)</option>
+                  </select>
+                </div>
+                <div class="sysctl-row">
+                  <div><strong>tcp_slow_start_after_idle</strong><span class="muted tiny">0 keeps cwnd warm for bursts</span></div>
+                  <select class="select-input compact-sel" data-net-sel="tcp_slow_start_after_idle">
+                    <option value="0">0 (Keep warm)</option><option value="1">1 (Reset after idle)</option>
+                  </select>
+                </div>
+                <div class="sysctl-row">
+                  <div><strong>tcp_tw_reuse</strong><span class="muted tiny">TIME_WAIT socket reuse</span></div>
+                  <select class="select-input compact-sel" data-net-sel="tcp_tw_reuse">
+                    <option value="0">0 (Off)</option><option value="1">1 (Global)</option><option value="2">2 (Loopback only)</option>
+                  </select>
+                </div>
+              </div>
+              <div id="tcpBuffers" class="kv-grid mt-sm"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Helios 4GB RAM / VM Profile</h2>
+                  <p class="muted small">Android init may override HeliosKernel's boot VM defaults.</p>
+                </div>
+                <button class="btn btn-sm btn-primary" id="btnRestoreVm">Restore 100/0/5/15</button>
+              </div>
+              <div class="control-group">
+                <div class="control-label"><span><code>vm.swappiness</code> (Helios: 100)</span><strong id="vmSwapVal" class="mono">100</strong></div>
+                <input type="range" id="vmSwapSlider" min="0" max="200" step="5" value="100">
+              </div>
+              <div class="control-group">
+                <div class="control-label"><span><code>vm.page-cluster</code> (Helios: 0)</span><strong id="vmPcVal" class="mono">0</strong></div>
+                <input type="range" id="vmPcSlider" min="0" max="5" step="1" value="0">
+              </div>
+              <div class="control-group">
+                <div class="control-label"><span><code>vm.dirty_background_ratio</code> (Helios: 5)</span><strong id="vmDbgVal" class="mono">5%</strong></div>
+                <input type="range" id="vmDbgSlider" min="1" max="50" step="1" value="5">
+              </div>
+              <div class="control-group">
+                <div class="control-label"><span><code>vm.dirty_ratio</code> (Helios: 15)</span><strong id="vmDrVal" class="mono">15%</strong></div>
+                <input type="range" id="vmDrSlider" min="5" max="60" step="1" value="15">
+              </div>
+              <div class="control-group">
+                <div class="control-label"><span><code>vm.vfs_cache_pressure</code> (Default: 100)</span><strong id="vmVfsVal" class="mono">100</strong></div>
+                <input type="range" id="vmVfsSlider" min="10" max="500" step="10" value="100">
+              </div>
+              <div class="stepper-row mt-sm">
+                <button class="btn btn-sm btn-ghost" id="btnDropCaches">Drop Caches (sync + 3)</button>
+                <button class="btn btn-sm btn-primary" id="btnApplyVm">Apply VM Values</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= BOOT, VISUALS & DIAGNOSTICS TAB ================= -->
+        <section id="tab-settings" class="tab-panel">
+          <!-- NEW: Live Blur & Motion Studio -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Live Blur, Artwork &amp; Animation Studio</h2>
+                <p class="muted small">Tune real-time backdrop glass blur, artwork dimming, rain/ember particles, and 3D sheen animations. Stored locally in WebView.</p>
+              </div>
+              <button class="btn btn-sm btn-ghost" id="btnResetVisuals">Reset Look</button>
+            </div>
+            <div class="grid-2">
+              <div>
+                <div class="control-group">
+                  <div class="control-label"><span>Backdrop Artwork Blur</span><strong id="fxBgBlurVal" class="mono text-amber">18 px</strong></div>
+                  <input type="range" id="fxBgBlurSlider" min="0" max="44" step="1" value="18">
+                </div>
+                <div class="control-group">
+                  <div class="control-label"><span>Card Glass Blur (<code>backdrop-filter</code>)</span><strong id="fxCardBlurVal" class="mono text-cyan">18 px</strong></div>
+                  <input type="range" id="fxCardBlurSlider" min="0" max="32" step="1" value="18">
+                </div>
+                <div class="control-group">
+                  <div class="control-label"><span>Backdrop Brightness</span><strong id="fxDimVal" class="mono">52%</strong></div>
+                  <input type="range" id="fxDimSlider" min="20" max="95" step="1" value="52">
+                </div>
+              </div>
+              <div>
+                <div class="control-group row-between">
+                  <div><strong>Rain &amp; Ember Particle Canvas</strong><p class="muted tiny">Animated atmosphere layered over the main hero artwork.</p></div>
+                  <label class="switch"><input type="checkbox" id="fxParticlesToggle" checked><span class="slider-switch"></span></label>
+                </div>
+                <div class="control-group row-between">
+                  <div><strong>Interactive 3D Tilt &amp; Glass Sheen</strong><p class="muted tiny">Pointer-follow specular highlight and subtle parallax.</p></div>
+                  <label class="switch"><input type="checkbox" id="fxTiltToggle" checked><span class="slider-switch"></span></label>
+                </div>
+                <div class="control-group row-between">
+                  <div><strong>Ambient Artwork Behind All Tabs</strong><p class="muted tiny">Turn off for pure obsidian minimal background.</p></div>
+                  <label class="switch"><input type="checkbox" id="fxBackdropToggle" checked><span class="slider-switch"></span></label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2>Apply on Boot &amp; Bootloop Guard</h2>
+                <span id="bootGuardPill" class="pill pill-emerald">Guard: 0 / 2</span>
+              </div>
+              <div class="control-group row-between">
+                <div>
+                  <strong>Apply Safe Settings on Boot</strong>
+                  <p class="muted tiny">Re-applies TCP, QDisc, I/O, VM, Governors, and Thermal floor/ceiling after <code>sys.boot_completed=1</code>.</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="cfgSafeBoot"><span class="slider-switch"></span></label>
+              </div>
+              <div class="control-group row-between">
+                <div>
+                  <strong>Apply OC / Voltage / EEM on Boot</strong>
+                  <p class="muted tiny text-amber">Off by default. Protected by Bootloop Guard: skips after 2 incomplete boots (&lt; 90s uptime).</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="cfgOcBoot"><span class="slider-switch"></span></label>
+              </div>
+              <div class="stepper-row">
+                <button class="btn btn-sm btn-ghost" id="btnResetGuard">Reset Boot Guard</button>
+                <button class="btn btn-sm btn-danger" id="btnResetAllStock">Reset Everything to Stock</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Refresh &amp; Config Backup</h2>
+                <span class="pill pill-muted">Offline-Ready</span>
+              </div>
+              <div class="control-group">
+                <div class="control-label"><span>Live Telemetry Refresh Interval</span></div>
+                <select id="pollIntervalSelect" class="select-input">
+                  <option value="0">Manual only</option>
+                  <option value="2000">Every 2 seconds</option>
+                  <option value="3000" selected>Every 3 seconds</option>
+                  <option value="5000">Every 5 seconds</option>
+                </select>
+              </div>
+              <div class="control-group">
+                <div class="control-label"><span>Backup / Export Config JSON</span></div>
+                <div class="stepper-row">
+                  <button class="btn btn-sm btn-primary" id="btnExportCfg">Export Config</button>
+                  <button class="btn btn-sm btn-ghost" id="btnImportCfg">Import Config</button>
+                </div>
+                <textarea id="cfgJsonBox" class="code-box textarea-box mt-sm" rows="5" placeholder="Exported JSON appears here, or paste config JSON to import…"></textarea>
+              </div>
+            </div>
+          </div>
+
+          <!-- NEW: Diagnostics Bundle & Filtered dmesg -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Diagnostics Bundle &amp; Filtered Kernel Log</h2>
+                <p class="muted small">Generates the exact debug dump from HeliosKernel's README (<code>status</code>, <code>log</code>, <code>ttj</code>, <code>eem_*</code>, <code>oc_status</code>) or filters live <code>dmesg</code>.</p>
+              </div>
+              <div class="inline-actions">
+                <button class="btn btn-sm btn-primary" id="btnGenDiag">Generate Report</button>
+                <button class="btn btn-sm btn-ghost" id="btnCopyDiag">Copy</button>
+                <button class="btn btn-sm btn-ghost" id="btnReadDmesg">Read dmesg</button>
+              </div>
+            </div>
+            <pre id="diagBox" class="code-box">Click "Generate Report" or "Read dmesg" to inspect kernel telemetry…</pre>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Module Notes &amp; Firmware Layout (A075F)</h2>
+              <span class="pill pill-cyan">HeliosKernel 5.10.233</span>
+            </div>
+            <div class="kv-grid">
+              <div><span>Kernel Image</span><strong><code>helioz_cpu_oc</code> · BBR · 4GB VM · BakaSU</strong></div>
+              <div><span>vendor_dlkm</span><strong><code>mtk_gpufreq_mt6789.ko</code> · <code>thermal_interface.ko</code></strong></div>
+              <div><span>Optional Add-on</span><strong><code>cpuhvfs.ko</code> (<code>/proc/eem</code>) via <code>swap --add cpuhvfs</code></strong></div>
+              <div><span>Not in A07 Stock</span><strong><code>cpufreq_limit.ko</code> · <code>thermal_jatm.ko</code> · <code>mtk_fpsgo.ko</code></strong></div>
+            </div>
+            <p class="muted tiny mt-sm">Config stored persistently at <code>/data/adb/helios_ext/config.conf</code>. CLI helper: <code>/data/adb/modules/helios_kernel_ext/bin/heliosctl</code>.</p>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="parsers.js"></script>
+  <script src="bridge.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
