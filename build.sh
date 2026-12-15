@@ -13,9 +13,13 @@ echo "==> Validating shell & JS syntax..."
 for f in "$MOD_DIR/bin/heliosctl" "$MOD_DIR/customize.sh" "$MOD_DIR/service.sh" "$MOD_DIR/action.sh" "$MOD_DIR/uninstall.sh"; do
     sh -n "$f"
 done
-for f in "$MOD_DIR/webroot/parsers.js" "$MOD_DIR/webroot/bridge.js" "$MOD_DIR/webroot/app.js"; do
-    node --check "$f"
-done
+if command -v node >/dev/null 2>&1; then
+    for f in "$MOD_DIR/webroot/parsers.js" "$MOD_DIR/webroot/bridge.js" "$MOD_DIR/webroot/app.js"; do
+        node --check "$f"
+    done
+else
+    echo "    (skipping JS syntax check: node not installed)"
+fi
 
 echo "==> Building $OUT_ZIP..."
 mkdir -p "$DIST_DIR"
