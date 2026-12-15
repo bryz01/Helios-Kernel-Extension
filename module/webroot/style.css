@@ -24,10 +24,10 @@
   --danger: #fb7185;
   --danger-soft: rgba(244, 63, 94, 0.18);
 
-  /* Live customizable blur & atmosphere variables (tuned for smooth 60 FPS on mobile WebView) */
-  --bg-blur: 14px;
-  --card-blur: 0px;
-  --chrome-blur: 10px;
+  /* Live customizable blur & atmosphere variables */
+  --bg-blur: 18px;
+  --card-blur: 16px;
+  --chrome-blur: 16px;
   --bg-brightness: 0.52;
 
   --radius: 16px;
@@ -469,6 +469,12 @@ code {
   box-shadow: var(--shadow);
   overflow: hidden;
 }
+.btn.is-applying {
+  opacity: 0.72;
+  pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(244, 63, 94, 0.55), 0 0 16px rgba(244, 63, 94, 0.25);
+}
+
 [data-card-blur="on"] .card,
 [data-card-blur="on"] .stat-card {
   backdrop-filter: blur(var(--card-blur));

@@ -382,6 +382,49 @@ else
     fail "dmesg-filter failed"
 fi
 
+echo "== 13. Scoped status, batched writers & single-shell run-refresh =="
+# Recreate /proc/eem (removed in Section 10) to test scoped EEM reads
+mkdir -p "$MOCK/proc/eem"
+printf 'BIG: 825000\n' > "$MOCK/proc/eem/eem_cur_volt"
+printf '0 0\n' > "$MOCK/proc/eem/eem_offset"
+printf '0 0\n' > "$MOCK/proc/eem/eem_setclamp"
+OV_JSON="$(run_ctl status overview)"
+if printf '%s' "$OV_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and d['scope']=='overview' and d['eem']['cur_volt_raw']=='' and d['gpu']['opp_table_raw']=='' and d['gpu']['limit_table_raw']=='' and d['gpu']['gpufreq_status_raw']=='' and d['cpu_oc']['log_raw']==''" 2>/dev/null; then
+    ok "status overview skips MCUPM eem_cur_volt & heavy GPU/OC logs"
+else
+    fail "status overview leaked heavy reads"
+fi
+EEM_JSON="$(run_ctl status eem)"
+if printf '%s' "$EEM_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and d['scope']=='eem' and len(d['eem']['cur_volt_raw'])>0 and len(d['eem']['offset_raw'])>0" 2>/dev/null; then
+    ok "status eem returns MCUPM cur_volt_raw & offset_raw"
+else
+    fail "status eem missing EEM payloads"
+fi
+GPU_JSON="$(run_ctl status gpu)"
+if printf '%s' "$GPU_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and d['scope']=='gpu' and len(d['gpu']['opp_table_raw'])>0 and len(d['gpu']['limit_table_raw'])>0 and len(d['gpu']['gpufreq_status_raw'])>0" 2>/dev/null; then
+    ok "status gpu returns opp_table, limit_table & gpufreq_status"
+else
+    fail "status gpu missing GPU tables"
+fi
+
+assert_json_ok "set-vm-all 60 0 10 20 80" "$(run_ctl set-vm-all 60 0 10 20 80)" "True"
+assert_file_eq "vm-all swappiness" "$MOCK/proc/sys/vm/swappiness" "60"
+assert_file_eq "vm-all page_cluster" "$MOCK/proc/sys/vm/page-cluster" "0"
+assert_file_eq "vm-all dirty_bg" "$MOCK/proc/sys/vm/dirty_background_ratio" "10"
+assert_file_eq "vm-all dirty_ratio" "$MOCK/proc/sys/vm/dirty_ratio" "20"
+assert_file_eq "vm-all vfs_cache_pressure" "$MOCK/proc/sys/vm/vfs_cache_pressure" "80"
+# Restore vfs_cache_pressure=50 expected by trailing boot-apply assertion
+run_ctl set-vm vfs_cache_pressure 50 >/dev/null
+
+assert_json_ok "set-config-batch" "$(run_ctl set-config-batch thermal_maintain_interval=30 thermal_safety_cutoff_mc=95000)" "True"
+RR_JSON="$(run_ctl run-refresh overview set-net tcp_congestion bbr)"
+if printf '%s' "$RR_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['result']['ok'] is True and d['status']['ok'] is True and d['status']['scope']=='overview' and d['status']['eem']['cur_volt_raw']=='' and d['status']['network']['tcp_congestion']=='bbr' and d['status']['config']['saved']['thermal_maintain_interval']=='30'" 2>/dev/null; then
+    ok "run-refresh executes command + returns scoped status in 1 call"
+else
+    fail "run-refresh returned invalid payload: $RR_JSON"
+fi
+
+
 # Verify safe boot persistence restores governor, scheduler, read_ahead_kb & vfs_cache_pressure
 run_ctl set-config apply_safe_on_boot 1 >/dev/null
 printf 'schedutil\n' > "$MOCK/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"

@@ -576,6 +576,24 @@
           return { ok: true, message: 'Applied Bench preset (90 °C, performance gov, BBR).' };
         }
         return { ok: false, message: `Unknown preset: ${a0}` };
+      case 'set-vm-all':
+        sim.swappiness = Number(a0);
+        sim.pageCluster = Number(a1);
+        sim.dirtyBg = Number(a2);
+        sim.dirtyRatio = Number(args[3]);
+        sim.vfsPressure = Number(args[4]);
+        return { ok: true, message: `Applied VM values (${a0}/${a1}/${a2}/${args[3]}, vfs=${args[4]}).` };
+      case 'set-config-batch': {
+        let cnt = 0;
+        for (const kv of args) {
+          const i = String(kv).indexOf('=');
+          if (i > 0) {
+            simExec('set-config', [kv.slice(0, i), kv.slice(i + 1)]);
+            cnt++;
+          }
+        }
+        return { ok: true, message: `Saved ${cnt} setting(s).` };
+      }
       case 'daemon-tick':
         sim.daemonLog.push(`[preview] Tick ok (ttj=${sim.ttjFloorMc}, gpu_ceil=${sim.gpuCeilMc})`);
         return { ok: true, message: 'Tick complete.' };
@@ -588,12 +606,18 @@
     }
   }
 
+  let lastExecMs = 0;
+
   async function call(cmd, ...args) {
+    const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     if (!hasKsu()) {
-      return simExec(cmd, args);
+      const out = simExec(cmd, args);
+      lastExecMs = Math.round(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0);
+      return out;
     }
     const line = ['/system/bin/sh', shellQuote(HELIOS_CTL), shellQuote(cmd), ...args.map(shellQuote)].join(' ');
     const res = await execRaw(line);
+    lastExecMs = Math.round(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0);
     const text = (res.stdout || '').trim();
     try {
       return JSON.parse(text);
@@ -606,6 +630,22 @@
     }
   }
 
+  async function callWithStatus(scope, cmd, ...args) {
+    if (!hasKsu()) {
+      const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      const result = simExec(cmd, args);
+      const status = buildSimStatus();
+      lastExecMs = Math.round(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0);
+      return { result, status };
+    }
+    // Single root shell spawn for BOTH command execution and scoped status refresh
+    const out = await call('run-refresh', scope || 'overview', cmd, ...args);
+    if (out && out.result && out.status) {
+      return out;
+    }
+    return { result: out, status: null };
+  }
+
   function toast(msg) {
     if (hasKsu() && typeof global.ksu.toast === 'function') {
       try { global.ksu.toast(String(msg)); } catch (_) {}
@@ -615,6 +655,8 @@
   global.HeliosBridge = {
     isRootLive: hasKsu,
     call,
+    callWithStatus,
+    getLastExecMs: () => lastExecMs,
     toast,
     setSimFlags(opts) {
       if (typeof opts.eemLoaded === 'boolean') sim.eemLoaded = opts.eemLoaded;

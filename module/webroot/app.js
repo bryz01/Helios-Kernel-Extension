@@ -28,8 +28,8 @@
     'kyber': 'Latency-target NVMe/flash'
   };
   const VISUAL_DEFAULTS = {
-    bgBlur: 14,
-    cardBlur: 0,
+    bgBlur: 18,
+    cardBlur: 16,
     dim: 52,
     particles: true,
     tilt: true,
@@ -54,6 +54,8 @@
     pollTimer: null,
     refreshInFlight: false,
     cmdInFlight: false,
+    lastUserActionTs: 0,
+    lastScopeFetched: {},
     gpuOppOpen: false,
     gpuLimOpen: false,
     dirtySliders: new Set(),
@@ -63,7 +65,7 @@
   /* ---------------- Visual Studio & Live Blur ---------------- */
   function loadVisual() {
     try {
-      state.visual = Object.assign({}, VISUAL_DEFAULTS, JSON.parse(localStorage.getItem('helios_visual_v2') || '{}'));
+      state.visual = Object.assign({}, VISUAL_DEFAULTS, JSON.parse(localStorage.getItem('helios_visual_v3') || '{}'));
     } catch (_) {
       state.visual = Object.assign({}, VISUAL_DEFAULTS);
     }
@@ -71,7 +73,7 @@
   }
 
   function saveVisual() {
-    try { localStorage.setItem('helios_visual_v2', JSON.stringify(state.visual)); } catch (_) {}
+    try { localStorage.setItem('helios_visual_v3', JSON.stringify(state.visual)); } catch (_) {}
     applyVisual();
   }
 
@@ -264,12 +266,23 @@
     el.className = `toast ${kind === 'ok' ? 'ok' : kind === 'err' ? 'err' : ''}`;
     el.textContent = msg;
     $('toastStack').appendChild(el);
-    bridge.toast(msg);
     setTimeout(() => {
       el.style.opacity = '0';
       el.style.transition = 'opacity 0.25s';
       setTimeout(() => el.remove(), 260);
-    }, 3400);
+    }, 3200);
+  }
+
+  function applyStatus(s, scope) {
+    state.status = s;
+    if (scope) state.lastScopeFetched[scope] = Date.now();
+    const socC = Number(s.thermal.soc_max_mc) / 1000;
+    if (socC > 0) {
+      state.tempHistory.push(socC);
+      if (state.tempHistory.length > 36) state.tempHistory.shift();
+    }
+    renderHeaderAndBanners(s);
+    renderActiveTab(s);
   }
 
   function tempColor(c) {
@@ -287,28 +300,48 @@
   }
   function switchTab(tab) {
     state.tab = tab;
+    state.lastUserActionTs = Date.now();
     document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
     const [title, sub] = TAB_TITLES[tab] || TAB_TITLES.overview;
     $('pageTitle').textContent = title;
     $('pageSub').textContent = state.status ? `${state.status.device.model} · ${state.status.device.kernel}` : sub;
     if (state.status) renderActiveTab(state.status);
+    // Lazily fetch heavy/IPI-backed tab data once when switching into cpu/eem/gpu
+    if (tab === 'eem' || tab === 'gpu' || tab === 'cpu') {
+      const age = Date.now() - (state.lastScopeFetched[tab] || 0);
+      if (age > 6000) refresh(true, false, tab);
+    }
   }
 
   async function execAndRefresh(cmd, ...args) {
+    state.lastUserActionTs = Date.now();
     state.cmdInFlight = true;
+    const btn = $('btnRefresh');
+    btn.classList.add('spinning');
+    const activeEl = document.activeElement;
+    const targetBtn = activeEl && activeEl.tagName === 'BUTTON' && activeEl.id !== 'btnRefresh' ? activeEl : null;
+    if (targetBtn) targetBtn.classList.add('is-applying');
     try {
-      const res = await bridge.call(cmd, ...args);
+      const scope = state.tab || 'overview';
+      const { result: res, status } = await bridge.callWithStatus(scope, cmd, ...args);
       if (res && res.ok) {
         toast(res.message || `${cmd} applied`, 'ok');
         state.dirtySliders.clear();
-        await refresh(true, true);
+        if (status && status.ok) {
+          applyStatus(status, scope);
+        } else {
+          await refresh(true, true, scope);
+        }
       } else {
         toast((res && res.message) || `Failed: ${cmd}`, 'err');
       }
       return res;
     } finally {
       state.cmdInFlight = false;
+      state.lastUserActionTs = Date.now();
+      if (targetBtn) targetBtn.classList.remove('is-applying');
+      setTimeout(() => btn.classList.remove('spinning'), 160);
     }
   }
 
@@ -318,31 +351,25 @@
   }
 
   /* ---------------- Polling & Render ---------------- */
-  async function refresh(silent = false, force = false) {
+  async function refresh(silent = false, force = false, scopeOverride = null) {
     if (state.refreshInFlight && !force) return;
-    if (silent && !force && state.cmdInFlight) return;
+    if (silent && !force && (state.cmdInFlight || (Date.now() - state.lastUserActionTs < 2500))) return;
     state.refreshInFlight = true;
+    const scope = scopeOverride || state.tab || 'overview';
     const btn = $('btnRefresh');
     if (!silent) btn.classList.add('spinning');
     try {
-      const s = await bridge.call('status');
+      const s = await bridge.call('status', scope);
       if (!s || !s.ok) {
         if (!silent) toast((s && s.message) || 'Failed to read telemetry', 'err');
         return;
       }
-      state.status = s;
-      const socC = Number(s.thermal.soc_max_mc) / 1000;
-      if (socC > 0) {
-        state.tempHistory.push(socC);
-        if (state.tempHistory.length > 36) state.tempHistory.shift();
-      }
-      renderHeaderAndBanners(s);
-      renderActiveTab(s);
+      applyStatus(s, scope);
     } catch (e) {
       if (!silent) toast(`Telemetry error: ${e.message || e}`, 'err');
     } finally {
       state.refreshInFlight = false;
-      if (!silent) setTimeout(() => btn.classList.remove('spinning'), 220);
+      if (!silent) setTimeout(() => btn.classList.remove('spinning'), 200);
     }
   }
 
@@ -365,8 +392,10 @@
     const live = bridge.isRootLive();
     $('previewBanner').classList.toggle('hidden', live);
     const badge = $('modeBadge');
+    const ms = bridge.getLastExecMs ? bridge.getLastExecMs() : 0;
+    const msTag = ms > 0 ? ` · ${ms}ms` : '';
     badge.className = `pill ${live ? 'pill-emerald' : 'pill-amber'}`;
-    badge.innerHTML = `<i class="live-dot"></i>${live ? 'Live Root' : 'Preview'}`;
+    badge.innerHTML = `<i class="live-dot"></i>${live ? 'Live Root' : 'Preview'}${msTag}`;
     $('pageSub').textContent = `${s.device.model} · ${s.device.kernel}`;
     const hasNotice = !!(s.config.boot_notice || s.config.boot_guard_count >= 2);
     $('bootNoticeBanner').classList.toggle('hidden', !hasNotice);
@@ -793,7 +822,7 @@
   function bindEvents() {
     document.querySelectorAll('.nav-item').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
     document.querySelectorAll('[data-tab-jump]').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tabJump)));
-    $('btnRefresh').addEventListener('click', () => refresh(false));
+    $('btnRefresh').addEventListener('click', () => refresh(false, true));
     $('btnTheme').addEventListener('click', () => {
       const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
       document.documentElement.dataset.theme = next;
@@ -840,7 +869,7 @@
     });
 
     // EEM Refresh & Estimator
-    $('btnRefreshEem').addEventListener('click', () => refresh(false));
+    $('btnRefreshEem').addEventListener('click', () => refresh(false, true, 'eem'));
     $('calcBaseSelect').addEventListener('change', updateEemCalc);
     $('calcStepsSlider').addEventListener('input', updateEemCalc);
 
@@ -886,10 +915,11 @@
       b.addEventListener('click', () => { const [k, v] = b.dataset.thermPreset.split(':'); execAndRefresh('set-thermal', k, v); });
     });
     $('daemonEnableToggle').addEventListener('change', (e) => execAndRefresh('set-config', 'thermal_maintain_enabled', e.target.checked ? '1' : '0'));
-    $('btnSaveDaemonCfg').addEventListener('click', async () => {
-      await bridge.call('set-config', 'thermal_maintain_interval', $('daemonIntervalSelect').value);
-      await execAndRefresh('set-config', 'thermal_safety_cutoff_mc', $('daemonCutoffSelect').value);
-    });
+    $('btnSaveDaemonCfg').addEventListener('click', () => execAndRefresh(
+      'set-config-batch',
+      `thermal_maintain_interval=${$('daemonIntervalSelect').value}`,
+      `thermal_safety_cutoff_mc=${$('daemonCutoffSelect').value}`
+    ));
     $('btnDaemonTick').addEventListener('click', () => execAndRefresh('daemon-tick'));
     $('btnViewDaemonLog').addEventListener('click', async () => {
       const r = await bridge.call('daemon-log');
@@ -910,13 +940,14 @@
     });
     $('btnRestoreVm').addEventListener('click', () => execAndRefresh('restore-vm'));
     $('btnDropCaches').addEventListener('click', () => execAndRefresh('drop-caches'));
-    $('btnApplyVm').addEventListener('click', async () => {
-      await bridge.call('set-vm', 'swappiness', $('vmSwapSlider').value);
-      await bridge.call('set-vm', 'page_cluster', $('vmPcSlider').value);
-      await bridge.call('set-vm', 'dirty_background_ratio', $('vmDbgSlider').value);
-      await bridge.call('set-vm', 'dirty_ratio', $('vmDrSlider').value);
-      await execAndRefresh('set-vm', 'vfs_cache_pressure', $('vmVfsSlider').value);
-    });
+    $('btnApplyVm').addEventListener('click', () => execAndRefresh(
+      'set-vm-all',
+      $('vmSwapSlider').value,
+      $('vmPcSlider').value,
+      $('vmDbgSlider').value,
+      $('vmDrSlider').value,
+      $('vmVfsSlider').value
+    ));
 
     // Visual Studio controls
     $('fxBgBlurSlider').addEventListener('input', (e) => { state.visual.bgBlur = Number(e.target.value); saveVisual(); });
@@ -942,13 +973,12 @@
       try {
         const obj = JSON.parse($('cfgJsonBox').value || '{}');
         const saved = obj.saved || obj;
-        for (const [k, v] of Object.entries(saved)) {
-          if (['apply_safe_on_boot', 'apply_oc_on_boot', 'thermal_maintain_enabled', 'thermal_maintain_interval', 'thermal_safety_cutoff_mc'].includes(k)) {
-            await bridge.call('set-config', k, String(v));
-          }
-        }
-        toast('Config flags imported', 'ok');
-        await refresh(true);
+        const allowed = ['apply_safe_on_boot', 'apply_oc_on_boot', 'thermal_maintain_enabled', 'thermal_maintain_interval', 'thermal_safety_cutoff_mc'];
+        const pairs = Object.entries(saved)
+          .filter(([k]) => allowed.includes(k))
+          .map(([k, v]) => `${k}=${String(v)}`);
+        if (pairs.length === 0) return toast('No importable config flags found', 'err');
+        await execAndRefresh('set-config-batch', ...pairs);
       } catch (e) { toast(`Invalid JSON: ${e.message}`, 'err'); }
     });
     $('btnGenDiag').addEventListener('click', async () => {

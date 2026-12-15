@@ -442,6 +442,7 @@ emit_thermal_zones_and_soc() {
 }
 
 emit_eem_json() {
+    _scope="${1:-full}"
     _avail="false"
     _has_offset="false"
     _has_clamp="false"
@@ -457,18 +458,21 @@ emit_eem_json() {
     [ -r "$EEM_DIR/eem_setclamp" ] && _has_clamp="true"
     [ -r "$EEM_DIR/eem_cur_volt" ] && _has_cur="true"
 
-    # IMPORTANT per HeliosKernel README: read eem_cur_volt FIRST so MCUPM refreshes hw_offset/hw_clamp
-    if [ "$_has_cur" = "true" ]; then
-        _cur_raw="$(read_raw "$EEM_DIR/eem_cur_volt" 2>/dev/null || true)"
+    # IMPORTANT: reading /proc/eem/eem_cur_volt triggers a synchronous MCUPM IPI RPC
+    # (up to 2000ms timeout + mdelay(5) in eem-dbg.c). Only invoke it on eem/full scope!
+    if [ "$_scope" = "eem" ] || [ "$_scope" = "full" ]; then
+        if [ "$_has_cur" = "true" ]; then
+            _cur_raw="$(read_raw "$EEM_DIR/eem_cur_volt" 2>/dev/null || true)"
+        fi
+        if [ "$_has_offset" = "true" ]; then
+            _off_raw="$(read_raw "$EEM_DIR/eem_offset" 2>/dev/null || true)"
+        fi
+        if [ "$_has_clamp" = "true" ]; then
+            _clamp_raw="$(read_raw "$EEM_DIR/eem_setclamp" 2>/dev/null || true)"
+        fi
+        [ -r "$EEM_DIR/eem_disable" ] && read_one_into _dis_raw "$EEM_DIR/eem_disable" || true
+        [ -r "$EEM_DIR/eem_sn_disable" ] && read_one_into _sndis_raw "$EEM_DIR/eem_sn_disable" || true
     fi
-    if [ "$_has_offset" = "true" ]; then
-        _off_raw="$(read_raw "$EEM_DIR/eem_offset" 2>/dev/null || true)"
-    fi
-    if [ "$_has_clamp" = "true" ]; then
-        _clamp_raw="$(read_raw "$EEM_DIR/eem_setclamp" 2>/dev/null || true)"
-    fi
-    [ -r "$EEM_DIR/eem_disable" ] && _dis_raw="$(read_one "$EEM_DIR/eem_disable" 2>/dev/null || true)"
-    [ -r "$EEM_DIR/eem_sn_disable" ] && _sndis_raw="$(read_one "$EEM_DIR/eem_sn_disable" 2>/dev/null || true)"
 
     printf '{"available":%s,"has_offset":%s,"has_clamp":%s,"has_cur_volt":%s,' \
         "$_avail" "$_has_offset" "$_has_clamp" "$_has_cur"
@@ -478,17 +482,18 @@ emit_eem_json() {
     printf '"eem_disable_raw":%s,"eem_sn_disable_raw":%s,' \
         "$(json_str "$_dis_raw")" "$(json_str "$_sndis_raw")"
     printf '"saved_offsets":[%s,%s,%s,%s],"saved_clamps":[%s,%s,%s,%s]}' \
-        "$(json_str "$(cfg_get eem_offset_0)")" \
-        "$(json_str "$(cfg_get eem_offset_1)")" \
-        "$(json_str "$(cfg_get eem_offset_2)")" \
-        "$(json_str "$(cfg_get eem_offset_3)")" \
-        "$(json_str "$(cfg_get eem_clamp_0)")" \
-        "$(json_str "$(cfg_get eem_clamp_1)")" \
-        "$(json_str "$(cfg_get eem_clamp_2)")" \
-        "$(json_str "$(cfg_get eem_clamp_3)")"
+        "$(json_str "${_CC_eem_offset_0:-}")" \
+        "$(json_str "${_CC_eem_offset_1:-}")" \
+        "$(json_str "${_CC_eem_offset_2:-}")" \
+        "$(json_str "${_CC_eem_offset_3:-}")" \
+        "$(json_str "${_CC_eem_clamp_0:-}")" \
+        "$(json_str "${_CC_eem_clamp_1:-}")" \
+        "$(json_str "${_CC_eem_clamp_2:-}")" \
+        "$(json_str "${_CC_eem_clamp_3:-}")"
 }
 
 emit_cpu_oc_json() {
+    _scope="${1:-full}"
     _avail="false"
     [ -d "$CPU_OC_DIR" ] && [ -r "$CPU_OC_DIR/status" ] && _avail="true"
     _lk=""; _bk=""; _lu=""; _bu=""; _chk=""; _stat=""; _log=""
@@ -498,8 +503,12 @@ emit_cpu_oc_json() {
         read_one_into _lu "$CPU_OC_DIR/little_uv" || true
         read_one_into _bu "$CPU_OC_DIR/big_uv" || true
         read_one_into _chk "$CPU_OC_DIR/check" || true
-        _stat="$(read_raw "$CPU_OC_DIR/status" 2>/dev/null || true)"
-        _log="$(read_raw "$CPU_OC_DIR/log" 2>/dev/null || true)"
+        case "$_scope" in
+            overview|cpu|full)
+                _stat="$(read_raw "$CPU_OC_DIR/status" 2>/dev/null || true)"
+                [ "$_scope" = "overview" ] || _log="$(read_raw "$CPU_OC_DIR/log" 2>/dev/null || true)"
+                ;;
+        esac
     fi
     printf '{"available":%s,"little_khz":%s,"big_khz":%s,"little_uv":%s,"big_uv":%s,"check":%s,"status_raw":%s,"log_raw":%s}' \
         "$_avail" "$(json_str "$_lk")" "$(json_str "$_bk")" "$(json_str "$_lu")" "$(json_str "$_bu")" \
@@ -507,6 +516,7 @@ emit_cpu_oc_json() {
 }
 
 emit_gpu_json() {
+    _scope="${1:-full}"
     _avail="false"
     [ -d "$GPU_DIR" ] && [ -r "$GPU_DIR/volt_offset_steps" ] && _avail="true"
     _vs=""; _khz=""; _uv=""; _stat=""; _gstat=""; _opp=""; _lim=""; _clk=""
@@ -514,11 +524,19 @@ emit_gpu_json() {
         read_one_into _vs "$GPU_DIR/volt_offset_steps" || true
         read_one_into _khz "$GPU_DIR/oc_khz" || true
         read_one_into _uv "$GPU_DIR/oc_uv" || true
-        _stat="$(read_raw "$GPU_DIR/oc_status" 2>/dev/null || true)"
+        case "$_scope" in
+            overview|gpu|full)
+                _stat="$(read_raw "$GPU_DIR/oc_status" 2>/dev/null || true)"
+                ;;
+        esac
     fi
-    [ -r "$GPU_PROC_DIR/gpufreq_status" ] && _gstat="$(read_raw "$GPU_PROC_DIR/gpufreq_status" 2>/dev/null || true)"
-    [ -r "$GPU_PROC_DIR/gpu_working_opp_table" ] && _opp="$(read_raw "$GPU_PROC_DIR/gpu_working_opp_table" 2>/dev/null || true)"
-    [ -r "$GPU_PROC_DIR/limit_table" ] && _lim="$(read_raw "$GPU_PROC_DIR/limit_table" 2>/dev/null || true)"
+    case "$_scope" in
+        gpu|full)
+            [ -r "$GPU_PROC_DIR/gpufreq_status" ] && _gstat="$(read_raw "$GPU_PROC_DIR/gpufreq_status" 2>/dev/null || true)"
+            [ -r "$GPU_PROC_DIR/gpu_working_opp_table" ] && _opp="$(read_raw "$GPU_PROC_DIR/gpu_working_opp_table" 2>/dev/null || true)"
+            [ -r "$GPU_PROC_DIR/limit_table" ] && _lim="$(read_raw "$GPU_PROC_DIR/limit_table" 2>/dev/null || true)"
+            ;;
+    esac
     read_one_into _clk "$GPU_SYS_CLOCK" || true
 
     printf '{"available":%s,"has_oc":%s,"volt_offset_steps":%s,"oc_khz":%s,"oc_uv":%s,' \
@@ -726,42 +744,74 @@ emit_config_json() {
         "$_guard" "$(json_str "$_notice")" "$_cfg_saved_json"
 }
 
-cmd_status() {
-    ensure_config_dir >/dev/null 2>&1 || true
-    load_cfg_cache
-    _kern=""
+DEV_CACHE_FILE="${CONFIG_DIR}/device_info.cache"
+
+load_dev_cache() {
+    _kern=""; _model=""; _device=""; _android=""; _rootmgr=""; _selinux=""
     if [ -n "$SYS_ROOT" ] && [ -r "${SYS_ROOT}/uname_r" ]; then
         read_one_into _kern "${SYS_ROOT}/uname_r" || true
+    elif [ -r "/proc/sys/kernel/osrelease" ]; then
+        read_one_into _kern "/proc/sys/kernel/osrelease" || true
     else
         _kern="$(uname -r 2>/dev/null || true)"
     fi
+    if [ -z "$SYS_ROOT" ] && [ -r "$DEV_CACHE_FILE" ]; then
+        _ckern=""
+        IFS= read -r _ckern < "$DEV_CACHE_FILE" 2>/dev/null || true
+        if [ "$_ckern" = "$_kern" ]; then
+            {
+                IFS= read -r _ckern
+                IFS= read -r _model
+                IFS= read -r _device
+                IFS= read -r _android
+                IFS= read -r _rootmgr
+                IFS= read -r _selinux
+            } < "$DEV_CACHE_FILE" 2>/dev/null || true
+            if [ -n "$_model" ]; then
+                return 0
+            fi
+        fi
+    fi
+    _model="$(read_prop ro.product.model)"
+    _device="$(read_prop ro.product.device)"
+    _android="$(read_prop ro.build.version.release)"
+    _rootmgr="$(detect_root_manager)"
+    if [ -n "$SYS_ROOT" ] && [ -r "${SYS_ROOT}/selinux" ]; then
+        read_one_into _selinux "${SYS_ROOT}/selinux" || true
+    elif [ -r "/sys/fs/selinux/enforce" ]; then
+        read_one_into _enf "/sys/fs/selinux/enforce" || true
+        [ "$_enf" = "1" ] && _selinux="Enforcing" || _selinux="Permissive"
+    elif command -v getenforce >/dev/null 2>&1; then
+        _selinux="$(getenforce 2>/dev/null || true)"
+    fi
+    if [ -z "$SYS_ROOT" ] && [ -d "$CONFIG_DIR" ]; then
+        printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$_kern" "$_model" "$_device" "$_android" "$_rootmgr" "$_selinux" > "$DEV_CACHE_FILE" 2>/dev/null || true
+    fi
+}
+
+cmd_status() {
+    _scope="${1:-full}"
+    ensure_config_dir >/dev/null 2>&1 || true
+    load_cfg_cache
+    load_dev_cache
     _is_helios="false"
     case "$_kern" in
         *HeliosKernel*|*helios*|*Helios*) _is_helios="true" ;;
     esac
-    _model="$(read_prop ro.product.model)"
-    _device="$(read_prop ro.product.device)"
-    _android="$(read_prop ro.build.version.release)"
-    _selinux=""
-    if [ -n "$SYS_ROOT" ] && [ -r "${SYS_ROOT}/selinux" ]; then
-        read_one_into _selinux "${SYS_ROOT}/selinux" || true
-    elif command -v getenforce >/dev/null 2>&1; then
-        _selinux="$(getenforce 2>/dev/null || true)"
-    fi
     _uptime=""
     if read_one_into _uraw "${SYS_ROOT}/proc/uptime"; then
         _uptime="${_uraw%% *}"
         _uptime="${_uptime%%.*}"
     fi
 
-    printf '{"ok":true,"mock":%s,' "$( [ -n "$SYS_ROOT" ] && printf true || printf false )"
+    printf '{"ok":true,"mock":%s,"scope":%s,' "$( [ -n "$SYS_ROOT" ] && printf true || printf false )" "$(json_str "$_scope")"
     printf '"device":{"kernel":%s,"is_helios":%s,"model":%s,"device":%s,"android":%s,"root_manager":%s,"selinux":%s,"uptime_s":%s},' \
         "$(json_str "$_kern")" "$_is_helios" "$(json_str "$_model")" "$(json_str "$_device")" \
-        "$(json_str "$_android")" "$(json_str "$(detect_root_manager)")" "$(json_str "$_selinux")" "$(json_str "$_uptime")"
-    printf '"cpu_oc":'; emit_cpu_oc_json; printf ','
+        "$(json_str "$_android")" "$(json_str "$_rootmgr")" "$(json_str "$_selinux")" "$(json_str "$_uptime")"
+    printf '"cpu_oc":'; emit_cpu_oc_json "$_scope"; printf ','
     printf '"cpufreq":'; emit_cpufreq_json; printf ','
-    printf '"eem":'; emit_eem_json; printf ','
-    printf '"gpu":'; emit_gpu_json; printf ','
+    printf '"eem":'; emit_eem_json "$_scope"; printf ','
+    printf '"gpu":'; emit_gpu_json "$_scope"; printf ','
     printf '"thermal":'; emit_thermal_json; printf ','
     printf '"battery":'; emit_battery_json; printf ','
     printf '"storage":'; emit_storage_json; printf ','
@@ -1609,39 +1659,93 @@ cmd_apply_preset() {
     esac
 }
 
+cmd_set_vm_all() {
+    _vm_all_ok=1
+    if [ $# -lt 5 ]; then
+        write_json_result false "vm" "" "" 22 "Expected 5 VM arguments."
+        return 1
+    fi
+    cmd_set_vm swappiness "$1" >/dev/null 2>&1 || _vm_all_ok=0
+    cmd_set_vm page_cluster "$2" >/dev/null 2>&1 || _vm_all_ok=0
+    cmd_set_vm dirty_background_ratio "$3" >/dev/null 2>&1 || _vm_all_ok=0
+    cmd_set_vm dirty_ratio "$4" >/dev/null 2>&1 || _vm_all_ok=0
+    cmd_set_vm vfs_cache_pressure "$5" >/dev/null 2>&1 || _vm_all_ok=0
+    if [ "$_vm_all_ok" -eq 1 ]; then
+        write_json_result true "vm" "all" "applied" 0 "Applied VM values ($1/$2/$3/$4, vfs=$5)."
+    else
+        write_json_result false "vm" "all" "" 1 "One or more VM values rejected or failed."
+        return 1
+    fi
+}
+
+cmd_set_config_batch() {
+    _cnt=0
+    for _kv in "$@"; do
+        case "$_kv" in
+            *=*)
+                _k="${_kv%%=*}"
+                _v="${_kv#*=}"
+                cmd_set_config "$_k" "$_v" >/dev/null 2>&1 && _cnt=$(( _cnt + 1 )) || true
+                ;;
+        esac
+    done
+    write_json_result true "config" "batch" "$_cnt" 0 "Saved $_cnt setting(s)."
+}
+
+dispatch_cmd() {
+    _dcmd="$1"
+    shift 2>/dev/null || true
+    case "$_dcmd" in
+        status)             cmd_status "$@" ;;
+        summary)            cmd_summary ;;
+        apply-preset)       cmd_apply_preset "$@" ;;
+        set-cpu-oc)         cmd_set_cpu_oc "$@" ;;
+        set-eem)            cmd_set_eem "$@" ;;
+        set-gpu)            cmd_set_gpu "$@" ;;
+        set-thermal)        cmd_set_thermal "$@" ;;
+        set-net)            cmd_set_net "$@" ;;
+        set-vm)             cmd_set_vm "$@" ;;
+        set-vm-all)         cmd_set_vm_all "$@" ;;
+        set-gov)            cmd_set_governor "$@" ;;
+        set-io)             cmd_set_io "$@" ;;
+        drop-caches)        cmd_drop_caches ;;
+        diag-report)        cmd_diag_report ;;
+        dmesg-filter)       cmd_dmesg_filter ;;
+        set-config)         cmd_set_config "$@" ;;
+        set-config-batch)   cmd_set_config_batch "$@" ;;
+        reset-boot-guard)   cmd_reset_boot_guard ;;
+        restore-vm)         cmd_restore_vm_defaults ;;
+        reset-stock)        cmd_reset_all_stock ;;
+        daemon-start)       start_daemon && write_json_result true "daemon" "start" "running" 0 "Thermal maintain daemon started." || write_json_result false "daemon" "start" "stopped" 1 "Failed to start daemon." ;;
+        daemon-stop)        stop_daemon && write_json_result true "daemon" "stop" "stopped" 0 "Thermal maintain daemon stopped." ;;
+        daemon-tick)        thermal_maintain_tick && write_json_result true "daemon" "tick" "ok" 0 "Tick complete." ;;
+        daemon-loop)        cmd_daemon_loop ;;
+        daemon-log)         printf '{"ok":true,"log":%s}\n' "$(json_str "$(tail -n 60 "$DAEMON_LOG_FILE" 2>/dev/null || printf 'No daemon logs yet.')")" ;;
+        boot-apply)         cmd_boot_apply ;;
+        boot-mark-ok)       cmd_boot_mark_ok ;;
+        export-config)      ensure_config_dir >/dev/null 2>&1; emit_config_json; printf '\n' ;;
+        *)
+            printf '{"ok":false,"code":22,"message":%s}\n' "$(json_str "Unknown command: $_dcmd")"
+            return 1
+            ;;
+    esac
+}
+
 # --- Main dispatcher ---
 _cmd="${1:-status}"
 shift 2>/dev/null || true
 
-case "$_cmd" in
-    status)             cmd_status ;;
-    summary)            cmd_summary ;;
-    apply-preset)       cmd_apply_preset "$@" ;;
-    set-cpu-oc)         cmd_set_cpu_oc "$@" ;;
-    set-eem)            cmd_set_eem "$@" ;;
-    set-gpu)            cmd_set_gpu "$@" ;;
-    set-thermal)        cmd_set_thermal "$@" ;;
-    set-net)            cmd_set_net "$@" ;;
-    set-vm)             cmd_set_vm "$@" ;;
-    set-gov)            cmd_set_governor "$@" ;;
-    set-io)             cmd_set_io "$@" ;;
-    drop-caches)        cmd_drop_caches ;;
-    diag-report)        cmd_diag_report ;;
-    dmesg-filter)       cmd_dmesg_filter ;;
-    set-config)         cmd_set_config "$@" ;;
-    reset-boot-guard)   cmd_reset_boot_guard ;;
-    restore-vm)         cmd_restore_vm_defaults ;;
-    reset-stock)        cmd_reset_all_stock ;;
-    daemon-start)       start_daemon && write_json_result true "daemon" "start" "running" 0 "Thermal maintain daemon started." || write_json_result false "daemon" "start" "stopped" 1 "Failed to start daemon." ;;
-    daemon-stop)        stop_daemon && write_json_result true "daemon" "stop" "stopped" 0 "Thermal maintain daemon stopped." ;;
-    daemon-tick)        thermal_maintain_tick && write_json_result true "daemon" "tick" "ok" 0 "Tick complete." ;;
-    daemon-loop)        cmd_daemon_loop ;;
-    daemon-log)         printf '{"ok":true,"log":%s}\n' "$(json_str "$(tail -n 60 "$DAEMON_LOG_FILE" 2>/dev/null || printf 'No daemon logs yet.')")" ;;
-    boot-apply)         cmd_boot_apply ;;
-    boot-mark-ok)       cmd_boot_mark_ok ;;
-    export-config)      ensure_config_dir >/dev/null 2>&1; emit_config_json; printf '\n' ;;
-    *)
-        printf '{"ok":false,"code":22,"message":%s}\n' "$(json_str "Unknown command: $_cmd")"
-        exit 1
-        ;;
-esac
+if [ "$_cmd" = "run-refresh" ]; then
+    _rscope="${1:-overview}"
+    shift 2>/dev/null || true
+    _res_json="$(dispatch_cmd "$@")"
+    _res_rc=$?
+    [ -n "$_res_json" ] || _res_json='{"ok":false,"message":"Empty command output"}'
+    printf '{"result":%s,"status":' "$_res_json"
+    _CFG_CACHE_LOADED=0
+    cmd_status "$_rscope"
+    printf '}\n'
+    exit $_res_rc
+fi
+
+dispatch_cmd "$_cmd" "$@"
