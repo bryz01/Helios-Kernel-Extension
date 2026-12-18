@@ -31,6 +31,7 @@
   const VISUAL_DEFAULTS = {
     liveBlur: true,
     bgBlur: 18,
+    heroBlur: 4,
     cardBlur: 16,
     dim: 52,
     particles: true,
@@ -42,7 +43,7 @@
     cpu: ['CPU OC & Voltage', 'helioz_cpu_oc · live freqs & governors'],
     eem: ['EEM Steps & Curves', 'cpuhvfs.ko · 6.25 mV/step · banks 0..3'],
     gpu: ['GPU Voltage & OC', 'mtk_gpufreq_mt6789 · Mali-G57'],
-    presets: ['CPU & GPU Presets', 'Create, apply, import & export tuning recipes'],
+    presets: ['CPU, GPU, EEM & Thermal Presets', 'All EEM banks · TTJ floor · import & export'],
     thermal: ['Thermal Control', 'ttj_floor_mc, ceilings & maintain daemon'],
     network: ['Network, I/O & VM', 'TCP, qdisc, block scheduler & RAM'],
     settings: ['Config & Visual Studio', 'Live blur, boot guard & diagnostics']
@@ -91,8 +92,11 @@
     const r = document.documentElement.style;
     const liveBlur = state.visual.liveBlur !== false;
     const bgBlur = liveBlur ? Number(state.visual.bgBlur) || 0 : 0;
+    const heroBlur = liveBlur ? Number(state.visual.heroBlur) || 0 : 0;
     const cardBlur = liveBlur ? Number(state.visual.cardBlur) || 0 : 0;
     r.setProperty('--bg-blur', `${bgBlur}px`);
+    r.setProperty('--hero-blur', `${heroBlur}px`);
+    r.setProperty('--hero-scale', (1.04 + heroBlur * 0.006).toFixed(3));
     r.setProperty('--card-blur', `${cardBlur}px`);
     r.setProperty('--chrome-blur', `${cardBlur}px`);
     r.setProperty('--bg-brightness', (state.visual.dim / 100).toFixed(2));
@@ -104,6 +108,7 @@
     if (canvas) canvas.style.opacity = state.visual.particles ? '1' : '0';
 
     if ($('fxBgBlurSlider')) { $('fxBgBlurSlider').value = state.visual.bgBlur; $('fxBgBlurVal').textContent = `${state.visual.bgBlur} px`; }
+    if ($('fxHeroBlurSlider')) { $('fxHeroBlurSlider').value = state.visual.heroBlur; $('fxHeroBlurVal').textContent = `${state.visual.heroBlur} px`; }
     if ($('fxCardBlurSlider')) { $('fxCardBlurSlider').value = state.visual.cardBlur; $('fxCardBlurVal').textContent = `${state.visual.cardBlur} px`; }
     if ($('fxDimSlider')) { $('fxDimSlider').value = state.visual.dim; $('fxDimVal').textContent = `${state.visual.dim}%`; }
     if ($('fxLiveBlurToggle')) $('fxLiveBlurToggle').checked = liveBlur;
@@ -354,9 +359,15 @@
     state.lastUserActionTs = Date.now();
     document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
+    // A route change is a new workspace; never leave the user halfway down the
+    // previous tab's long preset editor or telemetry page.
+    document.documentElement.scrollTop = 0;
+    document.body.scrollTop = 0;
     const [title, sub] = TAB_TITLES[tab] || TAB_TITLES.overview;
     $('pageTitle').textContent = title;
+    $('pageTitle').title = title;
     $('pageSub').textContent = state.status ? `${state.status.device.model} · ${state.status.device.kernel}` : sub;
+    $('pageSub').title = $('pageSub').textContent;
     if (state.status) renderActiveTab(state.status);
     // Lazily fetch cached RAM-only scope when switching tabs (NEVER auto-triggers MCUPM IPI!)
     const sc = scopeForTab(tab);
@@ -462,8 +473,10 @@
       ? `Tap to run latency profile · cmd ${info.cmdMs || 0}ms, dev ${info.timings.dev}ms, cpu ${info.timings.cpu_oc}ms, eem ${info.timings.eem}ms, gpu ${info.timings.gpu}ms, therm ${info.timings.thermal}ms, batt ${info.timings.battery}ms`
       : 'Tap to run latency profile';
     badge.style.cursor = 'pointer';
-    badge.innerHTML = `<i class="live-dot"></i>${live ? 'Live Root' : 'Preview'}${msTag}`;
+    badge.innerHTML = `<i class="live-dot"></i><span class="mode-label">${live ? 'Live Root' : 'Preview'}</span>${msTag ? `<span class="mode-timing">${msTag}</span>` : ''}`;
     $('pageSub').textContent = `${s.device.model} · ${s.device.kernel}`;
+    $('pageSub').title = $('pageSub').textContent;
+    badge.title = `${live ? 'Live Root' : 'Preview'}${msTag} · ${badge.title}`;
     const hasNotice = !!(s.config.boot_notice || s.config.boot_guard_count >= 2);
     $('bootNoticeBanner').classList.toggle('hidden', !hasNotice);
     if (hasNotice) $('bootNoticeText').textContent = s.config.boot_notice || `Boot guard tripped (${s.config.boot_guard_count}/2)`;
@@ -477,6 +490,7 @@
 
     // Hero tags
     $('heroKernelTag').textContent = s.device.kernel;
+    $('heroKernelTag').title = s.device.kernel;
     $('heroTempTag').textContent = socC > 0 ? `${socC.toFixed(1)} °C` : '-- °C';
     $('heroTempTag').style.color = socC > 0 ? tempColor(socC) : '';
     const battW = b.available ? ((Math.abs(Number(b.current_ua) || 0) * (Number(b.voltage_uv) || 0)) / 1e12).toFixed(2) : null;
@@ -900,15 +914,23 @@
       toast('Saved preset data was invalid; built-in starters are still available.', 'err');
     }
     const seenIds = new Set();
+    let migrated = false;
     state.customPresets = [];
     stored.slice(0, 50).forEach((raw) => {
       const result = PS.normalizePreset(raw, { builtIn: false });
       if (!result.ok) return;
       result.preset.builtIn = false;
+      if (result.migrated) {
+        result.preset.migratedFromVersion = 1;
+        migrated = true;
+      }
       if (seenIds.has(result.preset.id)) result.preset.id = PS.makeId();
       seenIds.add(result.preset.id);
       state.customPresets.push(result.preset);
     });
+    if (migrated) {
+      try { localStorage.setItem(PS.STORAGE_KEY, JSON.stringify(state.customPresets)); } catch (_) {}
+    }
     try { state.activePresetId = localStorage.getItem(PS.ACTIVE_KEY) || null; } catch (_) { state.activePresetId = null; }
     if (state.activePresetId && !findPreset(state.activePresetId)) state.activePresetId = null;
     state.selectedPresetId = state.activePresetId || 'starter-a';
@@ -972,8 +994,9 @@
     const cpuModes = [];
     const gpuModes = [];
     if (v.cpuLittleMHz > 0 || v.cpuBigMHz > 0) cpuModes.push('OC');
-    if (v.cpuLittleEem < 0 || v.cpuBigEem < 0) cpuModes.push('UV');
-    else if (v.cpuLittleEem > 0 || v.cpuBigEem > 0 || v.cpuLittleMv > 0 || v.cpuBigMv > 0) cpuModes.push('+V');
+    const eemOffsets = [v.eemOffset0, v.eemOffset1, v.eemOffset2, v.eemOffset3];
+    if (eemOffsets.some((value) => value < 0)) cpuModes.push('UV');
+    else if (eemOffsets.some((value) => value > 0) || v.cpuLittleMv > 0 || v.cpuBigMv > 0) cpuModes.push('+V');
     if (v.gpuMHz > 0) gpuModes.push('OC');
     if (v.gpuOffsetSteps < 0) gpuModes.push('UV');
     else if (v.gpuOffsetSteps > 0 || v.gpuMv > 0) gpuModes.push('+V');
@@ -992,15 +1015,17 @@
         <span class="pill pill-muted">${preset.builtIn ? 'Starter' : 'Custom'}</span>
         ${presetModePill('CPU', cpuModes, cpuModes.includes('UV') ? 'emerald' : 'crimson')}
         ${presetModePill('GPU', gpuModes, gpuModes.includes('UV') ? 'emerald' : 'amber')}
+        ${v.ttjFloorC > 0 ? `<span class="pill pill-cyan">TTJ ${v.ttjFloorC} °C</span>` : ''}
+        ${preset.migratedFromVersion ? '<span class="pill pill-amber">Migrated · review</span>' : ''}
         ${lastApplied ? '<span class="pill pill-emerald">Last applied</span>' : ''}
       </div>
       <div class="preset-values">
-        <div class="preset-value"><span>Little CPU</span><strong>${esc(littleClock)}</strong><small>EEM ${esc(signedNumber(v.cpuLittleEem))} · floor ${v.cpuLittleMv > 0 ? esc(v.cpuLittleMv + ' mV') : 'Auto'}</small></div>
-        <div class="preset-value"><span>Big CPU</span><strong>${esc(bigClock)}</strong><small>EEM ${esc(signedNumber(v.cpuBigEem))} · floor ${v.cpuBigMv > 0 ? esc(v.cpuBigMv + ' mV') : 'Auto'}</small></div>
-        <div class="preset-value"><span>GPU top row</span><strong>${esc(gpuClock)}</strong><small>${v.gpuMv > 0 ? esc(v.gpuMv + ' mV') : 'Row default'} voltage</small></div>
-        <div class="preset-value"><span>GPU global offset</span><strong>${esc(signedNumber(v.gpuOffsetSteps))} steps</strong><small>${esc(signedNumber(v.gpuOffsetSteps * 6.25))} mV across all rows</small></div>
+        <div class="preset-value"><span>CPU clocks</span><strong>${esc(littleClock)} / ${esc(bigClock)}</strong><small>Little / big · row floors ${v.cpuLittleMv || 'auto'} / ${v.cpuBigMv || 'auto'} mV</small></div>
+        <div class="preset-value"><span>EEM offsets · banks 0–3</span><strong>${eemOffsets.map((value) => esc(signedNumber(value))).join(' · ')}</strong><small>Clamps ${[v.eemClamp0, v.eemClamp1, v.eemClamp2, v.eemClamp3].map((value) => esc(signedNumber(value))).join(' · ')} steps</small></div>
+        <div class="preset-value"><span>GPU</span><strong>${esc(gpuClock)} · ${esc(signedNumber(v.gpuOffsetSteps))} steps</strong><small>Top-row ${v.gpuMv > 0 ? esc(v.gpuMv + ' mV') : 'default'} · ${esc(signedNumber(v.gpuOffsetSteps * 6.25))} mV global</small></div>
+        <div class="preset-value"><span>TTJ thermal floor</span><strong>${v.ttjFloorC > 0 ? `${v.ttjFloorC} °C` : 'Stock / automatic'}</strong><small>Review temperatures after every apply</small></div>
       </div>
-      <p class="preset-card-footnote">0 clock = stock · 0 voltage = automatic · negative steps = undervolt</p>
+      <p class="preset-card-footnote">0 clock/EEM/floor = stock or automatic · negative EEM/GPU steps = undervolt · 16 values total</p>
       <div class="preset-card-actions">
         <button class="btn btn-primary preset-apply-btn" data-preset-action="apply" data-preset-id="${esc(preset.id)}" aria-label="Apply ${esc(preset.name)}">Apply</button>
         <button class="btn btn-ghost" data-preset-action="edit" data-preset-id="${esc(preset.id)}">${preset.builtIn ? 'Duplicate' : 'Edit'}</button>
@@ -1017,6 +1042,11 @@
     $('customPresetCount').textContent = `${state.customPresets.length} saved`;
     $('presetCountPill').textContent = `${PS.BUILT_IN_PRESETS.length} starters${state.customPresets.length ? ` · ${state.customPresets.length} saved` : ''}`;
     $('emptyCustomPresets').classList.toggle('hidden', state.customPresets.length > 0);
+    const migrated = state.customPresets.filter((preset) => preset.migratedFromVersion);
+    $('presetMigrationNotice').classList.toggle('hidden', migrated.length === 0);
+    $('presetMigrationText').textContent = migrated.length
+      ? `${migrated.length} saved preset${migrated.length === 1 ? '' : 's'} came from schema v1. New EEM banks/clamps and TTJ floor are 0 until you review them; open Edit or Apply to inspect the full recipe.`
+      : '';
   }
 
   function updatePresetAvailability(s) {
@@ -1024,7 +1054,8 @@
     const notes = [];
     if (!s || !s.cpu_oc || !s.cpu_oc.available) notes.push('helioz_cpu_oc is not detected; CPU clock/row-voltage values cannot be applied.');
     if (!s || !s.gpu || !s.gpu.available) notes.push('The Helios GPU interface is not detected; GPU values cannot be applied.');
-    if (!s || !s.eem || !s.eem.available) notes.push('cpuhvfs.ko is not detected; presets with nonzero CPU EEM offsets need it for CPU undervolting.');
+    if (!s || !s.eem || !s.eem.available) notes.push('cpuhvfs.ko is not detected; EEM offsets and clamps cannot be applied. Thermal and other available interfaces are still checked independently.');
+    if (!s || !s.thermal || !s.thermal.ttj_floor_available) notes.push('ttj_floor_mc is not detected; presets with a nonzero TTJ floor cannot be applied.');
     box.textContent = notes.join(' ');
     box.classList.toggle('hidden', notes.length === 0);
   }
@@ -1047,7 +1078,7 @@
     $('presetConfirmTitle').textContent = deleting ? `Delete “${preset.name}”?` : `Apply “${preset.name}”?`;
     $('presetConfirmText').textContent = deleting
       ? 'This removes the saved recipe from this WebView. It does not change current kernel values.'
-      : 'All 9 CPU/GPU values will be written. Clocks briefly return to stock during the voltage transition. Verify readback and temperatures afterward.';
+      : `All ${PS.FIELDS.length} CPU/GPU/EEM/thermal values will be written${preset.migratedFromVersion ? ', including migrated and newly added controls. Review every EEM clamp/offset and the TTJ floor before continuing' : ''}. Clocks briefly return to stock during the voltage transition. Verify readback and temperatures afterward.`;
     const button = $('btnConfirmPreset');
     button.textContent = deleting ? 'Confirm delete' : 'Confirm apply';
     button.className = `btn btn-sm ${deleting ? 'btn-danger' : 'btn-primary'}`;
@@ -1071,18 +1102,30 @@
     box.classList.toggle('hidden', !message);
   }
 
+  function presetFieldHtml(field, values) {
+    const range = field.nonzeroMin != null ? `0 or ${field.nonzeroMin}–${field.max}` : `${field.min}–${field.max}`;
+    const label = field.group === 'eem' ? `${field.kind === 'offset' ? 'Offset' : 'Clamp'} · bank ${field.bank}` : field.label;
+    return `<label class="preset-number-field" for="preset-field-${field.key}">
+      <span class="preset-number-head">${esc(label)}<span>${esc(range)}</span></span>
+      <span class="preset-number-wrap">
+        <input id="preset-field-${field.key}" data-preset-field="${field.key}" type="number" inputmode="${field.integer ? 'numeric' : 'decimal'}" min="${field.min}" max="${field.max}" step="${field.step}" value="${esc(values[field.key])}" title="${esc(field.help)}">
+        <span>${esc(field.unit)}</span>
+      </span>
+      ${field.group === 'eem' ? '' : `<small>${esc(field.help)}</small>`}
+    </label>`;
+  }
+
   function renderPresetFields(values) {
-    PS.FIELDS.forEach((field) => {
-      const range = field.nonzeroMin != null ? `0 or ${field.nonzeroMin}–${field.max}` : `${field.min}–${field.max}`;
-      const html = `<label class="preset-number-field" for="preset-field-${field.key}">
-        <span class="preset-number-head">${esc(field.label)}<span>${esc(range)}</span></span>
-        <span class="preset-number-wrap">
-          <input id="preset-field-${field.key}" data-preset-field="${field.key}" type="number" inputmode="${field.integer ? 'numeric' : 'decimal'}" min="${field.min}" max="${field.max}" step="${field.step}" value="${esc(values[field.key])}">
-          <span>${esc(field.unit)}</span>
-        </span>
-        <small>${esc(field.help)}</small>
-      </label>`;
-      $(field.group === 'cpu' ? 'cpuPresetFields' : 'gpuPresetFields').insertAdjacentHTML('beforeend', html);
+    const containers = { cpu: 'cpuPresetFields', gpu: 'gpuPresetFields', thermal: 'thermalPresetFields' };
+    PS.FIELDS.filter((field) => field.group !== 'eem').forEach((field) => {
+      $(containers[field.group]).insertAdjacentHTML('beforeend', presetFieldHtml(field, values));
+    });
+    PS.EEM_BANK_NAMES.forEach((bankName, bank) => {
+      const fields = PS.FIELDS.filter((field) => field.group === 'eem' && field.bank === bank);
+      $('eemPresetFields').insertAdjacentHTML('beforeend', `<section class="eem-preset-bank">
+        <div class="eem-preset-bank-head"><span>Bank ${bank}</span><strong>${esc(bankName)}</strong></div>
+        ${fields.map((field) => presetFieldHtml(field, values)).join('')}
+      </section>`);
     });
   }
 
@@ -1113,7 +1156,10 @@
     $('btnSavePreset').textContent = editingId ? 'Save changes' : 'Save preset';
     $('cpuPresetFields').innerHTML = '';
     $('gpuPresetFields').innerHTML = '';
+    $('eemPresetFields').innerHTML = '';
+    $('thermalPresetFields').innerHTML = '';
     renderPresetFields(values);
+    $('presetEditorMigration').classList.toggle('hidden', !existing || !existing.migratedFromVersion);
     showPresetEditorError('');
     setPresetView('editor');
   }
@@ -1123,6 +1169,8 @@
     const values = PS.fromStatus(state.status);
     $('cpuPresetFields').innerHTML = '';
     $('gpuPresetFields').innerHTML = '';
+    $('eemPresetFields').innerHTML = '';
+    $('thermalPresetFields').innerHTML = '';
     renderPresetFields(values);
     const checked = PS.validateValues(values);
     showPresetEditorError(checked.ok ? '' : `Captured values need review: ${checked.message}`);
@@ -1242,6 +1290,7 @@
   function runPresetImport() {
     try {
       const imported = PS.parseImport($('presetJsonBox').value);
+      const migratedCount = imported.filter((preset) => preset.migratedFromVersion).length;
       if (state.customPresets.length + imported.length > 50) throw new Error('The library can hold at most 50 custom presets.');
       const used = new Set(allPresets().map((preset) => preset.name.toLowerCase()));
       imported.forEach((preset) => {
@@ -1254,7 +1303,7 @@
       state.selectedPresetId = imported[0].id;
       setPresetView('library');
       renderPresetLibrary();
-      toast(`${imported.length} preset${imported.length === 1 ? '' : 's'} imported and saved. Nothing was applied.`, 'ok');
+      toast(`${imported.length} preset${imported.length === 1 ? '' : 's'} imported and saved. Nothing was applied.${migratedCount ? ` Review ${migratedCount} migrated preset${migratedCount === 1 ? '' : 's'} before applying.` : ''}`, migratedCount ? 'err' : 'ok');
     } catch (error) {
       toast(`Import failed: ${error.message}`, 'err');
     }
@@ -1262,13 +1311,15 @@
 
   function presetApplyProblem(preset, s) {
     const v = preset.values;
-    if ((v.cpuLittleEem !== 0 || v.cpuBigEem !== 0) && (!s || !s.eem || !s.eem.available)) {
-      return `${preset.name} uses CPU EEM offsets, but cpuhvfs.ko (/proc/eem) is unavailable.`;
+    const eemValues = [v.eemOffset0, v.eemOffset1, v.eemOffset2, v.eemOffset3, v.eemClamp0, v.eemClamp1, v.eemClamp2, v.eemClamp3];
+    if (eemValues.some((value) => value !== 0) && (!s || !s.eem || !s.eem.available)) {
+      return `${preset.name} uses EEM offsets or clamps, but cpuhvfs.ko (/proc/eem) is unavailable.`;
     }
     const cpuOc = [v.cpuLittleMHz, v.cpuBigMHz, v.cpuLittleMv, v.cpuBigMv].some((value) => value !== 0);
     if (cpuOc && (!s || !s.cpu_oc || !s.cpu_oc.available)) return `${preset.name} needs the unavailable helioz_cpu_oc interface.`;
     const gpuOc = [v.gpuOffsetSteps, v.gpuMHz, v.gpuMv].some((value) => value !== 0);
     if (gpuOc && (!s || !s.gpu || !s.gpu.available)) return `${preset.name} needs the unavailable Helios GPU interface.`;
+    if (v.ttjFloorC !== 0 && (!s || !s.thermal || !s.thermal.ttj_floor_available)) return `${preset.name} needs the unavailable ttj_floor_mc thermal interface.`;
     if (!s) return 'Telemetry is still loading; try again in a moment.';
     return '';
   }
@@ -1512,6 +1563,7 @@
     // Visual Studio controls
     $('fxLiveBlurToggle').addEventListener('change', (e) => { state.visual.liveBlur = e.target.checked; saveVisual(); });
     $('fxBgBlurSlider').addEventListener('input', (e) => { state.visual.bgBlur = Number(e.target.value); saveVisual(); });
+    $('fxHeroBlurSlider').addEventListener('input', (e) => { state.visual.heroBlur = Number(e.target.value); saveVisual(); });
     $('fxCardBlurSlider').addEventListener('input', (e) => { state.visual.cardBlur = Number(e.target.value); saveVisual(); });
     $('fxDimSlider').addEventListener('input', (e) => { state.visual.dim = Number(e.target.value); saveVisual(); });
     $('fxParticlesToggle').addEventListener('change', (e) => { state.visual.particles = e.target.checked; saveVisual(); });

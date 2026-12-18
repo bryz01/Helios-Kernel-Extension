@@ -47,7 +47,7 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="9" cy="12" r="2.5"/><path d="M15 10h4M15 14h4"/></svg>
           <span>GPU</span>
         </button>
-        <button class="nav-item" data-tab="presets" aria-label="CPU and GPU Tuning Presets">
+        <button class="nav-item" data-tab="presets" aria-label="CPU, GPU, EEM and Thermal Tuning Presets">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3 9 5-9 5-9-5 9-5z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></svg>
           <span>Presets</span>
         </button>
@@ -59,8 +59,6 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
           <span>Net/IO</span>
         </button>
-      </div>
-      <div class="nav-footer">
         <button class="nav-item" data-tab="settings" aria-label="Boot, Visuals and Diagnostics">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>Config</span>
@@ -558,8 +556,8 @@
             <div class="card-head">
               <div>
                 <span class="preset-eyebrow">LIVE TUNING LIBRARY</span>
-                <h2>CPU &amp; GPU Presets</h2>
-                <p class="muted small">Save complete tuning recipes, switch between them, and carry them between devices as validated JSON.</p>
+                <h2>CPU, GPU, EEM &amp; Thermal Presets</h2>
+                <p class="muted small">Save complete tuning recipes with every EEM bank and the TTJ floor, then carry them between devices as validated JSON.</p>
               </div>
               <span id="presetCountPill" class="pill pill-cyan">2 starters</span>
             </div>
@@ -584,6 +582,10 @@
           </div>
 
           <div id="presetAvailability" class="inline-warn hidden" role="status"></div>
+          <div id="presetMigrationNotice" class="banner banner-amber glass hidden" role="status">
+            <strong>Review migrated presets before applying.</strong>
+            <span id="presetMigrationText" class="muted small"></span>
+          </div>
 
           <div id="presetConfirmBar" class="preset-confirm hidden" role="alert">
             <div>
@@ -611,7 +613,7 @@
             <div id="emptyCustomPresets" class="empty-presets">
               <div class="empty-preset-icon" aria-hidden="true">+</div>
               <strong>No custom presets yet</strong>
-              <p>Create a stock recipe or capture your current CPU/GPU tuning.</p>
+              <p>Create a stock recipe or capture your current CPU, GPU, EEM, and thermal tuning.</p>
               <button id="btnEmptyCreatePreset" class="btn btn-sm btn-ghost">Create your first preset</button>
             </div>
           </div>
@@ -639,16 +641,30 @@
                 <button id="btnCaptureCurrent" class="btn btn-sm btn-ghost">Capture current values</button>
                 <span class="muted tiny">Uses the latest telemetry; review before saving.</span>
               </div>
+              <div id="presetEditorMigration" class="inline-warn hidden" role="status">This preset was migrated from schema v1. New EEM banks, clamps, and TTJ floor were initialized to 0. Review every value or capture current telemetry before saving and applying.</div>
 
               <div class="grid-2 preset-editor-groups">
                 <div class="preset-editor-group preset-editor-cpu">
-                  <div class="preset-group-head"><h3>CPU</h3><span class="pill pill-crimson">Clocks · voltage · EEM</span></div>
+                  <div class="preset-group-head"><h3>CPU</h3><span class="pill pill-crimson">Clocks · row voltage</span></div>
                   <div id="cpuPresetFields" class="preset-field-list"></div>
                 </div>
                 <div class="preset-editor-group preset-editor-gpu">
                   <div class="preset-group-head"><h3>GPU</h3><span class="pill pill-amber">Clock · voltage</span></div>
                   <div id="gpuPresetFields" class="preset-field-list"></div>
                 </div>
+              </div>
+
+              <div class="preset-editor-group preset-editor-eem">
+                <div class="preset-group-head">
+                  <div><h3>EEM Voltage — All Banks</h3><p class="muted tiny">Offset moves the bank curve; clamp limits firmware adjustment. Negative values undervolt.</p></div>
+                  <span class="pill pill-emerald">4 banks · offset + clamp</span>
+                </div>
+                <div id="eemPresetFields" class="eem-preset-grid"></div>
+              </div>
+
+              <div class="preset-editor-group preset-editor-thermal">
+                <div class="preset-group-head"><h3>Thermal</h3><span class="pill pill-cyan">TTJ floor</span></div>
+                <div id="thermalPresetFields" class="preset-field-list"></div>
               </div>
               <div id="presetEditorError" class="inline-danger hidden" role="alert"></div>
               <div class="stepper-row preset-editor-footer">
@@ -980,7 +996,11 @@
                   <input type="range" id="fxBgBlurSlider" min="0" max="44" step="1" value="18">
                 </div>
                 <div class="control-group">
-                  <div class="control-label"><span>Card Glass Blur (<code>backdrop-filter</code>)</span><strong id="fxCardBlurVal" class="mono text-cyan">16 px</strong></div>
+                  <div class="control-label"><span>Hero Artwork Blur</span><strong id="fxHeroBlurVal" class="mono text-amber">4 px</strong></div>
+                  <input type="range" id="fxHeroBlurSlider" min="0" max="24" step="1" value="4">
+                </div>
+                <div class="control-group">
+                  <div class="control-label"><span>Card &amp; Chip Glass Blur (<code>backdrop-filter</code>)</span><strong id="fxCardBlurVal" class="mono text-cyan">16 px</strong></div>
                   <input type="range" id="fxCardBlurSlider" min="0" max="32" step="1" value="16">
                 </div>
                 <div class="control-group">
@@ -990,7 +1010,7 @@
               </div>
               <div>
                 <div class="control-group row-between">
-                  <div><strong>Live Blur Effect</strong><p class="muted tiny">Master switch for real-time artwork, card, top bar, and navigation blur.</p></div>
+                  <div><strong>Live Blur Effect</strong><p class="muted tiny">Master switch for hero/background artwork, cards, status chips, top bar, and navigation blur.</p></div>
                   <label class="switch"><input type="checkbox" id="fxLiveBlurToggle" checked><span class="slider-switch"></span></label>
                 </div>
                 <div class="control-group row-between">

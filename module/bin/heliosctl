@@ -1588,10 +1588,10 @@ cmd_reset_all_stock() {
     [ -w "$CPU_OC_DIR/big_uv" ] && printf '0\n' > "$CPU_OC_DIR/big_uv" 2>/dev/null || true
     [ -w "$CPU_OC_DIR/check" ] && printf 'Y\n' > "$CPU_OC_DIR/check" 2>/dev/null || true
     if [ -w "$EEM_DIR/eem_offset" ]; then
-        for _b in 0 1; do printf '%d 0\n' "$_b" > "$EEM_DIR/eem_offset" 2>/dev/null || true; done
+        for _b in 0 1 2 3; do printf '%d 0\n' "$_b" > "$EEM_DIR/eem_offset" 2>/dev/null || true; done
     fi
     if [ -w "$EEM_DIR/eem_setclamp" ]; then
-        for _b in 0 1; do printf '%d 0\n' "$_b" > "$EEM_DIR/eem_setclamp" 2>/dev/null || true; done
+        for _b in 0 1 2 3; do printf '%d 0\n' "$_b" > "$EEM_DIR/eem_setclamp" 2>/dev/null || true; done
     fi
     [ -w "$GPU_DIR/volt_offset_steps" ] && printf '0\n' > "$GPU_DIR/volt_offset_steps" 2>/dev/null || true
     [ -w "$GPU_DIR/oc_khz" ] && printf '0\n' > "$GPU_DIR/oc_khz" 2>/dev/null || true
@@ -1602,7 +1602,10 @@ cmd_reset_all_stock() {
     cfg_set apply_oc_on_boot 0
     cfg_set thermal_maintain_enabled 0
     cfg_set cpu_little_khz 0; cfg_set cpu_big_khz 0; cfg_set cpu_little_uv 0; cfg_set cpu_big_uv 0; cfg_set cpu_oc_check Y
-    cfg_set eem_offset_0 0; cfg_set eem_offset_1 0; cfg_set eem_clamp_0 0; cfg_set eem_clamp_1 0
+    for _b in 0 1 2 3; do
+        cfg_set "eem_offset_${_b}" 0
+        cfg_set "eem_clamp_${_b}" 0
+    done
     cfg_set gpu_volt_steps 0; cfg_set gpu_oc_khz 0; cfg_set gpu_oc_uv 0
     cfg_set ttj_floor_mc 0; cfg_set gpu_thermal_ceiling_mc 0; cfg_set cpu_thermal_ceiling_mc 0
     write_json_result true "reset_all_stock" "stock" "stock" 0 "All CPU/GPU/EEM/thermal nodes reset to stock (0)."
@@ -1905,8 +1908,8 @@ cmd_apply_preset() {
     esac
 }
 
-# --- Validated all-or-nothing-preflight CPU/GPU tuning presets ---
-# The WebUI sends all nine key=value pairs. Missing optional nodes are allowed only
+# --- Validated all-or-nothing-preflight CPU/GPU/EEM/thermal tuning presets ---
+# The WebUI sends all 16 key=value pairs. Missing optional nodes are allowed only
 # when their target is zero; a required nonzero target fails before any write.
 tuning_node_for_key() {
     case "$1" in
@@ -1914,10 +1917,12 @@ tuning_node_for_key() {
         cpu_big_khz)     _TUNE_NODE="$CPU_OC_DIR/big_khz" ;;
         cpu_little_uv)   _TUNE_NODE="$CPU_OC_DIR/little_uv" ;;
         cpu_big_uv)      _TUNE_NODE="$CPU_OC_DIR/big_uv" ;;
-        eem_offset_0|eem_offset_1) _TUNE_NODE="$EEM_DIR/eem_offset" ;;
+        eem_offset_0|eem_offset_1|eem_offset_2|eem_offset_3) _TUNE_NODE="$EEM_DIR/eem_offset" ;;
+        eem_clamp_0|eem_clamp_1|eem_clamp_2|eem_clamp_3) _TUNE_NODE="$EEM_DIR/eem_setclamp" ;;
         gpu_volt_steps)  _TUNE_NODE="$GPU_DIR/volt_offset_steps" ;;
         gpu_oc_khz)      _TUNE_NODE="$GPU_DIR/oc_khz" ;;
         gpu_oc_uv)       _TUNE_NODE="$GPU_DIR/oc_uv" ;;
+        ttj_floor_mc)    _TUNE_NODE="$THERM_MOD_DIR/ttj_floor_mc" ;;
         *)               _TUNE_NODE="" ;;
     esac
     [ -n "$_TUNE_NODE" ]
@@ -1951,7 +1956,7 @@ validate_tuning_value() {
             [ "$_TVV_VAL" -le 1200000 ] || return 1
             [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 762500 ] || return 1
             ;;
-        eem_offset_0|eem_offset_1)
+        eem_offset_0|eem_offset_1|eem_offset_2|eem_offset_3|eem_clamp_0|eem_clamp_1|eem_clamp_2|eem_clamp_3)
             _TUNE_EXPECT="-30..70 EEM steps"
             is_int "$_TVV_VAL" || return 1
             [ "$_TVV_VAL" -ge -30 ] && [ "$_TVV_VAL" -le 70 ] || return 1
@@ -1972,6 +1977,10 @@ validate_tuning_value() {
             is_uint "$_TVV_VAL" || return 1
             [ "$_TVV_VAL" -le 1100000 ] || return 1
             [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 550000 ] || return 1
+            ;;
+        ttj_floor_mc)
+            _TUNE_EXPECT="0 or 60000..95000 mC"
+            validate_thermal_mc "$_TVV_VAL" || return 1
             ;;
         *) return 1 ;;
     esac
@@ -2020,17 +2029,20 @@ apply_tuning_stage() {
             voltage:cpu_big_uv)
                 apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_cpu_oc big_uv "$_ATS_VAL" || return 1
                 ;;
-            voltage:eem_offset_0)
-                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_eem offset 0 "$_ATS_VAL" || return 1
+            voltage:eem_clamp_[0-3])
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_eem clamp "${_ATS_KEY##*_}" "$_ATS_VAL" || return 1
                 ;;
-            voltage:eem_offset_1)
-                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_eem offset 1 "$_ATS_VAL" || return 1
+            voltage:eem_offset_[0-3])
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_eem offset "${_ATS_KEY##*_}" "$_ATS_VAL" || return 1
                 ;;
             voltage:gpu_volt_steps)
                 apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_gpu volt_offset_steps "$_ATS_VAL" || return 1
                 ;;
             voltage:gpu_oc_uv)
                 apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_gpu oc_uv "$_ATS_VAL" || return 1
+                ;;
+            thermal:ttj_floor_mc)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_thermal ttj_floor_mc "$_ATS_VAL" || return 1
                 ;;
             clock:cpu_little_khz)
                 [ "$_ATS_VAL" = "0" ] && continue
@@ -2060,13 +2072,13 @@ cmd_preset_apply_failed() {
     cmd_set_cpu_oc little_khz 0 >/dev/null 2>&1 || true
     cmd_set_cpu_oc big_khz 0 >/dev/null 2>&1 || true
     cmd_set_gpu oc_khz 0 >/dev/null 2>&1 || true
-    write_json_result false "preset.$_PF_KEY" "$_PF_VAL" "stock_clocks" "$_PF_RC" "Preset stopped at $_PF_KEY: $_PF_DETAIL CPU/GPU clocks were returned to stock; verify voltage/EEM readback."
+    write_json_result false "preset.$_PF_KEY" "$_PF_VAL" "stock_clocks" "$_PF_RC" "Preset stopped at $_PF_KEY: $_PF_DETAIL CPU/GPU clocks were returned to stock; verify voltage/EEM/thermal readback."
     return 1
 }
 
 cmd_apply_tuning_preset() {
-    if [ "$#" -ne 9 ]; then
-        write_json_result false "preset" "cpu_gpu" "" 22 "Expected all 9 CPU/GPU tuning key=value pairs."
+    if [ "$#" -ne 16 ]; then
+        write_json_result false "preset" "cpu_gpu" "" 22 "Expected all 16 CPU/GPU/EEM/thermal tuning key=value pairs."
         return 1
     fi
     _TUNE_SEEN=" "
@@ -2097,7 +2109,7 @@ cmd_apply_tuning_preset() {
         fi
         _TUNE_SEEN="${_TUNE_SEEN}$_k "
     done
-    for _TUNE_REQ in cpu_little_khz cpu_big_khz cpu_little_uv cpu_big_uv eem_offset_0 eem_offset_1 gpu_volt_steps gpu_oc_khz gpu_oc_uv; do
+    for _TUNE_REQ in cpu_little_khz cpu_big_khz cpu_little_uv cpu_big_uv eem_clamp_0 eem_clamp_1 eem_clamp_2 eem_clamp_3 eem_offset_0 eem_offset_1 eem_offset_2 eem_offset_3 gpu_volt_steps gpu_oc_khz gpu_oc_uv ttj_floor_mc; do
         case "$_TUNE_SEEN" in
             *" $_TUNE_REQ "*) ;;
             *) write_json_result false "preset.$_TUNE_REQ" "" "" 22 "Missing required tuning key: $_TUNE_REQ"; return 1 ;;
@@ -2106,11 +2118,12 @@ cmd_apply_tuning_preset() {
 
     _PRESET_FAIL_KEY=""
     _PRESET_FAIL_MSG=""
-    # Safe transition: stock clocks -> voltage/EEM targets -> requested clocks.
+    # Safe transition: stock clocks -> voltage/EEM -> thermal -> requested clocks.
     apply_tuning_stage reset "$@" || { cmd_preset_apply_failed; return 1; }
     apply_tuning_stage voltage "$@" || { cmd_preset_apply_failed; return 1; }
+    apply_tuning_stage thermal "$@" || { cmd_preset_apply_failed; return 1; }
     apply_tuning_stage clock "$@" || { cmd_preset_apply_failed; return 1; }
-    write_json_result true "preset" "cpu_gpu" "9_values" 0 "Applied all 9 tuning values. Clocks transitioned through stock; verify OC/EEM readback and temperatures."
+    write_json_result true "preset" "cpu_gpu" "16_values" 0 "Applied all 16 tuning values. Clocks transitioned through stock; verify OC/EEM/thermal readback and temperatures."
 }
 
 cmd_set_vm_all() {

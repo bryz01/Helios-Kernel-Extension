@@ -113,8 +113,8 @@ id:1, DVFS_TABLE
 [0],freq = [2200], eem = [52], pmic = [3a]
 ipi_ret:0
 EOF
-printf 'bank 0: req_offset=0 hw_offset=0 ipi_ret=0\nbank 1: req_offset=0 hw_offset=0 ipi_ret=0\n' > "$MOCK/proc/eem/eem_offset"
-printf 'bank 0: req_clamp=0 hw_clamp=0 ipi_ret=0\nbank 1: req_clamp=0 hw_clamp=0 ipi_ret=0\n' > "$MOCK/proc/eem/eem_setclamp"
+printf 'bank 0: req_offset=0 hw_offset=0 ipi_ret=0\nbank 1: req_offset=0 hw_offset=0 ipi_ret=0\nbank 2: req_offset=0 hw_offset=0 ipi_ret=0\nbank 3: req_offset=0 hw_offset=0 ipi_ret=0\n' > "$MOCK/proc/eem/eem_offset"
+printf 'bank 0: req_clamp=0 hw_clamp=0 ipi_ret=0\nbank 1: req_clamp=0 hw_clamp=0 ipi_ret=0\nbank 2: req_clamp=0 hw_clamp=0 ipi_ret=0\nbank 3: req_clamp=0 hw_clamp=0 ipi_ret=0\n' > "$MOCK/proc/eem/eem_setclamp"
 printf 'eemsn_disable:0\n' > "$MOCK/proc/eem/eem_disable"
 printf 'sn_disable:0\n' > "$MOCK/proc/eem/eem_sn_disable"
 
@@ -294,8 +294,18 @@ run_ctl reset-boot-guard >/dev/null
 assert_file_eq "reset-boot-guard zeroes counter" "$MOCK/data/adb/helios_ext/boot_guard" "0"
 
 echo "== 10. Reset to stock & missing /proc/eem =="
+run_ctl set-eem offset 2 4 >/dev/null
+run_ctl set-eem clamp 3 -1 >/dev/null
 assert_json_ok "reset-stock" "$(run_ctl reset-stock)" "True"
 assert_file_eq "reset-stock zeroes gpu oc_khz" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/oc_khz" "0"
+assert_file_eq "reset-stock clears EEM bank 3 offset" "$MOCK/proc/eem/eem_offset" "3 0"
+assert_file_eq "reset-stock clears EEM bank 3 clamp" "$MOCK/proc/eem/eem_setclamp" "3 0"
+RESET_CONFIG="$(run_ctl export-config)"
+if printf '%s' "$RESET_CONFIG" | python3 -c "import json,sys; s=json.load(sys.stdin)['saved']; assert all(s['eem_offset_'+str(i)]=='0' and s['eem_clamp_'+str(i)]=='0' for i in range(4))" 2>/dev/null; then
+    ok "reset-stock clears persisted EEM controls on all four banks"
+else
+    fail "reset-stock left persisted EEM values: $RESET_CONFIG"
+fi
 rm -rf "$MOCK/proc/eem"
 MISSING_STATUS="$(run_ctl status)"
 if printf '%s' "$MISSING_STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['eem']['available'] is False" 2>/dev/null; then
@@ -457,49 +467,107 @@ const assert = require("assert");
 const PS = require(process.argv[1]);
 const a = PS.BUILT_IN_PRESETS[0];
 const b = PS.BUILT_IN_PRESETS[1];
+assert.strictEqual(PS.VERSION, 2);
+assert.strictEqual(PS.FIELDS.length, 16);
 assert.strictEqual(PS.BUILT_IN_PRESETS.length, 2);
 assert(a.values.gpuOffsetSteps < 0 && a.values.cpuLittleMHz > 2000 && a.values.cpuBigMHz > 2200);
-assert(b.values.gpuMHz > 1100 && b.values.cpuLittleEem < 0 && b.values.cpuBigEem < 0);
+assert(b.values.gpuMHz > 1100 && b.values.eemOffset0 < 0 && b.values.eemOffset1 < 0);
+for (const key of ["eemOffset0", "eemOffset1", "eemOffset2", "eemOffset3", "eemClamp0", "eemClamp1", "eemClamp2", "eemClamp3", "ttjFloorC"]) {
+  assert.strictEqual(a.values[key], 0, `starter A must preserve stock ${key}`);
+}
+for (const key of ["eemOffset2", "eemOffset3", "eemClamp0", "eemClamp1", "eemClamp2", "eemClamp3", "ttjFloorC"]) {
+  assert.strictEqual(b.values[key], 0, `starter B must preserve stock ${key}`);
+}
 const args = PS.toCommandArgs(b);
-assert.strictEqual(args.length, 9);
-assert(args.includes("eem_offset_0=-2") && args.includes("gpu_oc_khz=1200000") && args.includes("gpu_oc_uv=900000"));
-const imported = PS.parseImport(JSON.stringify(PS.exportPayload(a)));
+assert.strictEqual(args.length, 16);
+assert(args.includes("eem_offset_0=-2") && args.includes("eem_offset_1=-2"));
+assert(args.includes("eem_clamp_3=0") && args.includes("eem_offset_3=0") && args.includes("ttj_floor_mc=0"));
+assert(args.includes("gpu_oc_khz=1200000") && args.includes("gpu_oc_uv=900000"));
+const exportedA = PS.exportPayload(a);
+assert.strictEqual(exportedA.version, 2);
+const imported = PS.parseImport(JSON.stringify(exportedA));
 assert.strictEqual(imported.length, 1);
 assert.strictEqual(imported[0].name, "Preset A");
 assert.strictEqual(imported[0].builtIn, false);
 assert.notStrictEqual(imported[0].id, a.id);
 assert.deepStrictEqual(imported[0].values, a.values);
+const legacy = { format: PS.FORMAT, version: 1, preset: { name: "Legacy", values: {
+  cpuLittleMHz: 2100, cpuBigMHz: 2300, cpuLittleMv: 0, cpuBigMv: 0,
+  cpuLittleEem: -2, cpuBigEem: -3, gpuOffsetSteps: -2, gpuMHz: 1200, gpuMv: 900
+} } };
+const migrated = PS.parseImport(JSON.stringify(legacy))[0];
+assert.strictEqual(migrated.migratedFromVersion, 1);
+assert.strictEqual(migrated.values.eemOffset0, -2);
+assert.strictEqual(migrated.values.eemOffset1, -3);
+for (const key of ["eemOffset2", "eemOffset3", "eemClamp0", "eemClamp1", "eemClamp2", "eemClamp3", "ttjFloorC"]) {
+  assert.strictEqual(migrated.values[key], 0, `migration must default ${key}`);
+}
+assert.strictEqual(PS.normalizePreset(migrated).preset.migratedFromVersion, 1, "review marker survives reload");
+assert.strictEqual(PS.exportPayload(migrated).preset.migratedFromVersion, 1, "review marker travels with portable export");
+assert.strictEqual(PS.parseImport(JSON.stringify(PS.exportPayload(migrated)))[0].migratedFromVersion, 1, "review marker survives export/import");
+const directLegacyExport = PS.exportPayload(legacy.preset);
+assert.strictEqual(directLegacyExport.version, 2);
+assert.strictEqual(directLegacyExport.preset.values.eemOffset1, -3);
+assert.strictEqual(directLegacyExport.preset.migratedFromVersion, 1);
+assert.throws(() => PS.parseImport(JSON.stringify({ format: PS.FORMAT, version: 1, preset: { name: "Bad", values: {} } })), /Missing preset value/);
 const invalid = PS.copyValues(a.values);
 invalid.gpuOffsetSteps = -21;
 assert.strictEqual(PS.validateValues(invalid).ok, false);
-assert.throws(() => PS.parseImport(JSON.stringify({ format: PS.FORMAT, version: 1, preset: { name: "Bad", values: {} } })), /Missing preset value/);
+invalid.gpuOffsetSteps = 0; invalid.eemClamp2 = 71;
+assert.strictEqual(PS.validateValues(invalid).ok, false);
+invalid.eemClamp2 = 0; invalid.ttjFloorC = 59;
+assert.strictEqual(PS.validateValues(invalid).ok, false);
 const current = PS.fromStatus({
   cpu_oc: { little_khz: "2100000", big_khz: "0", little_uv: "812500", big_uv: "0" },
   gpu: { volt_offset_steps: "-2", oc_khz: "1200000", oc_uv: "900000" },
-  eem: { offset_raw: "bank 0: req_offset=-2 hw_offset=-2 ipi_ret=0\nbank 1: req_offset=-3 hw_offset=-3 ipi_ret=0" },
+  eem: {
+    offset_raw: "bank 0: req_offset=-2 hw_offset=-2 ipi_ret=0\nbank 1: req_offset=-3 hw_offset=-3 ipi_ret=0\nbank 2: req_offset=4 hw_offset=4 ipi_ret=0\nbank 3: req_offset=5 hw_offset=5 ipi_ret=0",
+    clamp_raw: "bank 0: req_clamp=-4 hw_clamp=-4 ipi_ret=0\nbank 1: req_clamp=-3 hw_clamp=-3 ipi_ret=0\nbank 2: req_clamp=-2 hw_clamp=-2 ipi_ret=0\nbank 3: req_clamp=2 hw_clamp=2 ipi_ret=0"
+  },
+  thermal: { ttj_floor_mc: "78000" },
   config: { saved: {} }
 });
 assert.strictEqual(current.cpuLittleMHz, 2100);
-assert.strictEqual(current.cpuBigEem, -3);
+assert.strictEqual(current.eemOffset1, -3);
+assert.strictEqual(current.eemOffset3, 5);
+assert.strictEqual(current.eemClamp3, 2);
+assert.strictEqual(current.ttjFloorC, 78);
 assert.strictEqual(current.gpuMv, 900);
-console.log("  [PASS] preset schema assertions passed");
+assert.strictEqual(PS.toCommandArgs({ values: current }).length, 16);
+console.log("  [PASS] preset schema v2, migration, starters & JSON round-trip assertions passed");
 ' "$REPO_ROOT/module/webroot/presets.js" && PASS=$((PASS + 1)) || fail "preset schema unit tests"
 
-echo "== 15. Guarded CPU/GPU preset batch writer =="
+echo "== 15. Guarded CPU/GPU/EEM/thermal preset batch writer =="
 run_ctl reset-stock >/dev/null
 apply_preset_a() {
     run_ctl apply-tuning-preset \
         cpu_little_khz=2100000 cpu_big_khz=2300000 \
         cpu_little_uv=0 cpu_big_uv=0 \
-        eem_offset_0=0 eem_offset_1=0 \
-        gpu_volt_steps=-2 gpu_oc_khz=0 gpu_oc_uv=0
+        eem_clamp_0=0 eem_clamp_1=0 eem_clamp_2=0 eem_clamp_3=0 \
+        eem_offset_0=0 eem_offset_1=0 eem_offset_2=0 eem_offset_3=0 \
+        gpu_volt_steps=-2 gpu_oc_khz=0 gpu_oc_uv=0 ttj_floor_mc=0
 }
 apply_preset_b() {
     run_ctl apply-tuning-preset \
         cpu_little_khz=0 cpu_big_khz=0 \
         cpu_little_uv=0 cpu_big_uv=0 \
-        eem_offset_0=-2 eem_offset_1=-2 \
-        gpu_volt_steps=0 gpu_oc_khz=1200000 gpu_oc_uv=900000
+        eem_clamp_0=0 eem_clamp_1=0 eem_clamp_2=0 eem_clamp_3=0 \
+        eem_offset_0=-2 eem_offset_1=-2 eem_offset_2=0 eem_offset_3=0 \
+        gpu_volt_steps=0 gpu_oc_khz=1200000 gpu_oc_uv=900000 ttj_floor_mc=0
+}
+apply_preset_all_banks() {
+    run_ctl apply-tuning-preset \
+        cpu_little_khz=0 cpu_big_khz=0 cpu_little_uv=0 cpu_big_uv=0 \
+        eem_clamp_0=-4 eem_clamp_1=-3 eem_clamp_2=-2 eem_clamp_3=-1 \
+        eem_offset_0=-2 eem_offset_1=-3 eem_offset_2=4 eem_offset_3=5 \
+        gpu_volt_steps=1 gpu_oc_khz=0 gpu_oc_uv=0 ttj_floor_mc=78000
+}
+apply_preset_thermal() {
+    run_ctl apply-tuning-preset \
+        cpu_little_khz=0 cpu_big_khz=0 cpu_little_uv=0 cpu_big_uv=0 \
+        eem_clamp_0=0 eem_clamp_1=0 eem_clamp_2=0 eem_clamp_3=0 \
+        eem_offset_0=0 eem_offset_1=0 eem_offset_2=0 eem_offset_3=0 \
+        gpu_volt_steps=0 gpu_oc_khz=0 gpu_oc_uv=0 ttj_floor_mc=78000
 }
 assert_json_ok "preset A CPU OC + GPU UV accepted" "$(apply_preset_a)" "True"
 assert_file_eq "preset A little CPU clock" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2100000"
@@ -507,14 +575,16 @@ assert_file_eq "preset A big CPU clock" "$MOCK/sys/module/helioz_cpu_oc/paramete
 assert_file_eq "preset A GPU undervolt" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/volt_offset_steps" "-2"
 assert_file_eq "preset A leaves GPU clock at stock" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/oc_khz" "0"
 A_CONFIG="$(run_ctl export-config)"
-if printf '%s' "$A_CONFIG" | python3 -c "import json,sys; d=json.load(sys.stdin); s=d['saved']; assert s['cpu_little_khz']=='2100000' and s['cpu_big_khz']=='2300000' and s['gpu_volt_steps']=='-2' and s['eem_offset_0']=='0' and s['eem_offset_1']=='0'" 2>/dev/null; then
+if printf '%s' "$A_CONFIG" | python3 -c "import json,sys; d=json.load(sys.stdin); s=d['saved']; assert s['cpu_little_khz']=='2100000' and s['cpu_big_khz']=='2300000' and s['gpu_volt_steps']=='-2' and s['eem_offset_0']=='0' and s['eem_offset_3']=='0' and s['eem_clamp_2']=='0' and s['ttj_floor_mc']=='0'" 2>/dev/null; then
     ok "preset A persists all CPU/GPU/EEM targets"
 else
     fail "preset A config persistence failed: $A_CONFIG"
 fi
 RR_PRESET="$(run_ctl run-refresh presets apply-tuning-preset \
     cpu_little_khz=2100000 cpu_big_khz=2300000 cpu_little_uv=0 cpu_big_uv=0 \
-    eem_offset_0=0 eem_offset_1=0 gpu_volt_steps=-2 gpu_oc_khz=0 gpu_oc_uv=0)"
+    eem_clamp_0=0 eem_clamp_1=0 eem_clamp_2=0 eem_clamp_3=0 \
+    eem_offset_0=0 eem_offset_1=0 eem_offset_2=0 eem_offset_3=0 \
+    gpu_volt_steps=-2 gpu_oc_khz=0 gpu_oc_uv=0 ttj_floor_mc=0)"
 if printf '%s' "$RR_PRESET" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['result']['ok'] is True and d['status']['ok'] is True and d['status']['scope']=='presets' and d['status']['config']['saved']['gpu_volt_steps']=='-2'" 2>/dev/null; then
     ok "run-refresh applies a preset and returns scoped readback in one call"
 else
@@ -531,20 +601,57 @@ if printf '%s' "$B_CONFIG" | python3 -c "import json,sys; d=json.load(sys.stdin)
 else
     fail "preset B config persistence failed: $B_CONFIG"
 fi
+assert_json_ok "all four EEM banks, clamps and TTJ floor accepted" "$(apply_preset_all_banks)" "True"
+assert_file_eq "bank 3 EEM offset uses exact kernel write format" "$MOCK/proc/eem/eem_offset" "3 5"
+assert_file_eq "bank 3 EEM clamp uses exact kernel write format" "$MOCK/proc/eem/eem_setclamp" "3 -1"
+assert_file_eq "preset TTJ floor reaches thermal node" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "78000"
+ALL_BANKS_CONFIG="$(run_ctl export-config)"
+if printf '%s' "$ALL_BANKS_CONFIG" | python3 -c "import json,sys; d=json.load(sys.stdin); s=d['saved']; assert [s['eem_offset_'+str(i)] for i in range(4)]==['-2','-3','4','5'] and [s['eem_clamp_'+str(i)] for i in range(4)]==['-4','-3','-2','-1'] and s['ttj_floor_mc']=='78000'" 2>/dev/null; then
+    ok "all EEM offset/clamp banks and TTJ floor persist"
+else
+    fail "all-bank config persistence failed: $ALL_BANKS_CONFIG"
+fi
 run_ctl set-cpu-oc little_khz 2400000 >/dev/null
 INVALID_PRESET="$(run_ctl apply-tuning-preset \
     cpu_little_khz=2100000 cpu_big_khz=2300000 cpu_little_uv=0 cpu_big_uv=0 \
-    eem_offset_0=0 eem_offset_1=0 gpu_volt_steps=-21 gpu_oc_khz=0 gpu_oc_uv=0 || true)"
+    eem_clamp_0=0 eem_clamp_1=0 eem_clamp_2=0 eem_clamp_3=0 \
+    eem_offset_0=0 eem_offset_1=0 eem_offset_2=0 eem_offset_3=0 \
+    gpu_volt_steps=-21 gpu_oc_khz=0 gpu_oc_uv=0 ttj_floor_mc=0 || true)"
 assert_json_ok "invalid preset value rejected" "$INVALID_PRESET" "False"
 assert_file_eq "invalid preset cannot reset clocks during preflight" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
 MISSING_KEY="$(run_ctl apply-tuning-preset cpu_little_khz=0 cpu_big_khz=0 cpu_little_uv=0 cpu_big_uv=0 eem_offset_0=0 eem_offset_1=0 gpu_volt_steps=0 gpu_oc_khz=0 || true)"
 assert_json_ok "incomplete preset rejected" "$MISSING_KEY" "False"
+# Force a write-time (not preflight) thermal failure and verify clock recovery.
+run_ctl set-cpu-oc little_khz 2400000 >/dev/null
+run_ctl set-cpu-oc big_khz 2500000 >/dev/null
+run_ctl set-gpu oc_khz 1250000 >/dev/null
+mv "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc.off"
+mkdir "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc"
+THERMAL_WRITE_FAILURE="$(apply_preset_a || true)"
+assert_json_ok "thermal-stage write failure rejected" "$THERMAL_WRITE_FAILURE" "False"
+if printf '%s' "$THERMAL_WRITE_FAILURE" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['target']=='preset.ttj_floor_mc' and 'stock' in d['message'] and 'thermal' in d['message']" 2>/dev/null; then
+    ok "thermal-stage failure identifies target and readback recovery"
+else
+    fail "thermal-stage failure returned unexpected payload: $THERMAL_WRITE_FAILURE"
+fi
+assert_file_eq "thermal failure returns little CPU clock to stock" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "0"
+assert_file_eq "thermal failure returns big CPU clock to stock" "$MOCK/sys/module/helioz_cpu_oc/parameters/big_khz" "0"
+assert_file_eq "thermal failure returns GPU clock to stock" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/oc_khz" "0"
+rmdir "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc"
+mv "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc.off" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc"
 rm -rf "$MOCK/proc/eem"
 assert_json_ok "zero EEM targets allow firmware without cpuhvfs" "$(apply_preset_a)" "True"
 run_ctl set-cpu-oc little_khz 2400000 >/dev/null
 MISSING_EEM="$(apply_preset_b || true)"
 assert_json_ok "nonzero CPU UV rejected when EEM is missing" "$MISSING_EEM" "False"
 assert_file_eq "missing EEM fails before clock transition" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
+mv "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc.off"
+assert_json_ok "zero TTJ target allows firmware without thermal node" "$(apply_preset_a)" "True"
+run_ctl set-cpu-oc little_khz 2400000 >/dev/null
+MISSING_THERMAL="$(apply_preset_thermal || true)"
+assert_json_ok "nonzero TTJ floor rejected when thermal node is missing" "$MISSING_THERMAL" "False"
+assert_file_eq "missing TTJ node fails before clock transition" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
+mv "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc.off" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc"
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
