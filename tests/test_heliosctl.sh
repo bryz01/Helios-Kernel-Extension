@@ -43,7 +43,7 @@ echo "== 1. Syntax checks =="
 for f in "$CTL" "$REPO_ROOT/module/customize.sh" "$REPO_ROOT/module/service.sh" "$REPO_ROOT/module/action.sh" "$REPO_ROOT/module/uninstall.sh"; do
     if sh -n "$f"; then ok "sh -n $(basename "$f")"; else fail "sh -n $(basename "$f")"; fi
 done
-for f in "$REPO_ROOT/module/webroot/parsers.js" "$REPO_ROOT/module/webroot/bridge.js" "$REPO_ROOT/module/webroot/app.js"; do
+for f in "$REPO_ROOT/module/webroot/parsers.js" "$REPO_ROOT/module/webroot/presets.js" "$REPO_ROOT/module/webroot/bridge.js" "$REPO_ROOT/module/webroot/app.js"; do
     if node --check "$f"; then ok "node --check $(basename "$f")"; else fail "node --check $(basename "$f")"; fi
 done
 
@@ -450,6 +450,101 @@ assert_file_eq "boot-apply restores policy0 governor" "$MOCK/sys/devices/system/
 assert_file_eq "boot-apply restores io scheduler" "$MOCK/sys/block/mmcblk0/queue/scheduler" "bfq"
 assert_file_eq "boot-apply restores read_ahead_kb" "$MOCK/sys/block/mmcblk0/queue/read_ahead_kb" "512"
 assert_file_eq "boot-apply restores vfs_cache_pressure" "$MOCK/proc/sys/vm/vfs_cache_pressure" "50"
+
+echo "== 14. Portable preset schema, starters & JSON round-trip =="
+node -e '
+const assert = require("assert");
+const PS = require(process.argv[1]);
+const a = PS.BUILT_IN_PRESETS[0];
+const b = PS.BUILT_IN_PRESETS[1];
+assert.strictEqual(PS.BUILT_IN_PRESETS.length, 2);
+assert(a.values.gpuOffsetSteps < 0 && a.values.cpuLittleMHz > 2000 && a.values.cpuBigMHz > 2200);
+assert(b.values.gpuMHz > 1100 && b.values.cpuLittleEem < 0 && b.values.cpuBigEem < 0);
+const args = PS.toCommandArgs(b);
+assert.strictEqual(args.length, 9);
+assert(args.includes("eem_offset_0=-2") && args.includes("gpu_oc_khz=1200000") && args.includes("gpu_oc_uv=900000"));
+const imported = PS.parseImport(JSON.stringify(PS.exportPayload(a)));
+assert.strictEqual(imported.length, 1);
+assert.strictEqual(imported[0].name, "Preset A");
+assert.strictEqual(imported[0].builtIn, false);
+assert.notStrictEqual(imported[0].id, a.id);
+assert.deepStrictEqual(imported[0].values, a.values);
+const invalid = PS.copyValues(a.values);
+invalid.gpuOffsetSteps = -21;
+assert.strictEqual(PS.validateValues(invalid).ok, false);
+assert.throws(() => PS.parseImport(JSON.stringify({ format: PS.FORMAT, version: 1, preset: { name: "Bad", values: {} } })), /Missing preset value/);
+const current = PS.fromStatus({
+  cpu_oc: { little_khz: "2100000", big_khz: "0", little_uv: "812500", big_uv: "0" },
+  gpu: { volt_offset_steps: "-2", oc_khz: "1200000", oc_uv: "900000" },
+  eem: { offset_raw: "bank 0: req_offset=-2 hw_offset=-2 ipi_ret=0\nbank 1: req_offset=-3 hw_offset=-3 ipi_ret=0" },
+  config: { saved: {} }
+});
+assert.strictEqual(current.cpuLittleMHz, 2100);
+assert.strictEqual(current.cpuBigEem, -3);
+assert.strictEqual(current.gpuMv, 900);
+console.log("  [PASS] preset schema assertions passed");
+' "$REPO_ROOT/module/webroot/presets.js" && PASS=$((PASS + 1)) || fail "preset schema unit tests"
+
+echo "== 15. Guarded CPU/GPU preset batch writer =="
+run_ctl reset-stock >/dev/null
+apply_preset_a() {
+    run_ctl apply-tuning-preset \
+        cpu_little_khz=2100000 cpu_big_khz=2300000 \
+        cpu_little_uv=0 cpu_big_uv=0 \
+        eem_offset_0=0 eem_offset_1=0 \
+        gpu_volt_steps=-2 gpu_oc_khz=0 gpu_oc_uv=0
+}
+apply_preset_b() {
+    run_ctl apply-tuning-preset \
+        cpu_little_khz=0 cpu_big_khz=0 \
+        cpu_little_uv=0 cpu_big_uv=0 \
+        eem_offset_0=-2 eem_offset_1=-2 \
+        gpu_volt_steps=0 gpu_oc_khz=1200000 gpu_oc_uv=900000
+}
+assert_json_ok "preset A CPU OC + GPU UV accepted" "$(apply_preset_a)" "True"
+assert_file_eq "preset A little CPU clock" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2100000"
+assert_file_eq "preset A big CPU clock" "$MOCK/sys/module/helioz_cpu_oc/parameters/big_khz" "2300000"
+assert_file_eq "preset A GPU undervolt" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/volt_offset_steps" "-2"
+assert_file_eq "preset A leaves GPU clock at stock" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/oc_khz" "0"
+A_CONFIG="$(run_ctl export-config)"
+if printf '%s' "$A_CONFIG" | python3 -c "import json,sys; d=json.load(sys.stdin); s=d['saved']; assert s['cpu_little_khz']=='2100000' and s['cpu_big_khz']=='2300000' and s['gpu_volt_steps']=='-2' and s['eem_offset_0']=='0' and s['eem_offset_1']=='0'" 2>/dev/null; then
+    ok "preset A persists all CPU/GPU/EEM targets"
+else
+    fail "preset A config persistence failed: $A_CONFIG"
+fi
+RR_PRESET="$(run_ctl run-refresh presets apply-tuning-preset \
+    cpu_little_khz=2100000 cpu_big_khz=2300000 cpu_little_uv=0 cpu_big_uv=0 \
+    eem_offset_0=0 eem_offset_1=0 gpu_volt_steps=-2 gpu_oc_khz=0 gpu_oc_uv=0)"
+if printf '%s' "$RR_PRESET" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['result']['ok'] is True and d['status']['ok'] is True and d['status']['scope']=='presets' and d['status']['config']['saved']['gpu_volt_steps']=='-2'" 2>/dev/null; then
+    ok "run-refresh applies a preset and returns scoped readback in one call"
+else
+    fail "preset run-refresh failed: $RR_PRESET"
+fi
+assert_json_ok "preset B GPU OC + CPU UV accepted" "$(apply_preset_b)" "True"
+assert_file_eq "preset B little CPU returns to stock" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "0"
+assert_file_eq "preset B big CPU returns to stock" "$MOCK/sys/module/helioz_cpu_oc/parameters/big_khz" "0"
+assert_file_eq "preset B GPU OC clock" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/oc_khz" "1200000"
+assert_file_eq "preset B GPU top voltage" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/oc_uv" "900000"
+B_CONFIG="$(run_ctl export-config)"
+if printf '%s' "$B_CONFIG" | python3 -c "import json,sys; d=json.load(sys.stdin); s=d['saved']; assert s['eem_offset_0']=='-2' and s['eem_offset_1']=='-2' and s['gpu_oc_khz']=='1200000' and s['gpu_oc_uv']=='900000'" 2>/dev/null; then
+    ok "preset B persists both CPU EEM undervolts and GPU OC"
+else
+    fail "preset B config persistence failed: $B_CONFIG"
+fi
+run_ctl set-cpu-oc little_khz 2400000 >/dev/null
+INVALID_PRESET="$(run_ctl apply-tuning-preset \
+    cpu_little_khz=2100000 cpu_big_khz=2300000 cpu_little_uv=0 cpu_big_uv=0 \
+    eem_offset_0=0 eem_offset_1=0 gpu_volt_steps=-21 gpu_oc_khz=0 gpu_oc_uv=0 || true)"
+assert_json_ok "invalid preset value rejected" "$INVALID_PRESET" "False"
+assert_file_eq "invalid preset cannot reset clocks during preflight" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
+MISSING_KEY="$(run_ctl apply-tuning-preset cpu_little_khz=0 cpu_big_khz=0 cpu_little_uv=0 cpu_big_uv=0 eem_offset_0=0 eem_offset_1=0 gpu_volt_steps=0 gpu_oc_khz=0 || true)"
+assert_json_ok "incomplete preset rejected" "$MISSING_KEY" "False"
+rm -rf "$MOCK/proc/eem"
+assert_json_ok "zero EEM targets allow firmware without cpuhvfs" "$(apply_preset_a)" "True"
+run_ctl set-cpu-oc little_khz 2400000 >/dev/null
+MISSING_EEM="$(apply_preset_b || true)"
+assert_json_ok "nonzero CPU UV rejected when EEM is missing" "$MISSING_EEM" "False"
+assert_file_eq "missing EEM fails before clock transition" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

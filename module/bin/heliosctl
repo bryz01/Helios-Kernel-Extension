@@ -115,11 +115,19 @@ EOF
     chmod 600 "$CONFIG_FILE" 2>/dev/null || true
 }
 
-# Precomputed control characters for zero-fork POSIX builtins
-_CR="$(printf '\r')"
-_TAB="$(printf '\t')"
+# Zero-fork output builtin: mksh lacks builtin printf (execs Toybox /system/bin/printf ~15ms/call!),
+# whereas `print -r --` is a pure mksh builtin (0 forks, 0 execve, no backslash/flag interpretation).
+if [ -n "${KSH_VERSION:-}" ]; then
+    out_line() { print -r -- "$1"; }
+    eval '_CR=$'\''\r'\''; _TAB=$'\''\t'\'''
+else
+    out_line() { printf '%s\n' "$1"; }
+    _CR="$(printf '\r')"
+    _TAB="$(printf '\t')"
+fi
 _NL='
 '
+_J=""
 _CFG_CACHE_LOADED=0
 
 load_cfg_cache() {
@@ -143,7 +151,33 @@ load_cfg_cache() {
                 else
                     _cfg_saved_json="${_cfg_saved_json},"
                 fi
-                _cfg_saved_json="${_cfg_saved_json}\"$_ck\":$(json_str "$_cv")"
+                js_set "$_cv"
+                _cfg_saved_json="${_cfg_saved_json}\"$_ck\":${_JS}"
+                ;;
+        esac
+    done < "$CONFIG_FILE"
+}
+
+cfg_get_into() {
+    # Zero-fork config lookup into variable $1
+    _cgi_var="$1"
+    _cgi_key="$2"
+    if [ "$_CFG_CACHE_LOADED" -eq 1 ]; then
+        case "$_cgi_key" in
+            ''|*[!a-zA-Z0-9_]*) eval "$_cgi_var=\"\""; return 0 ;;
+        esac
+        eval "$_cgi_var=\"\${_CC_${_cgi_key}:-}\""
+        return 0
+    fi
+    eval "$_cgi_var=\"\""
+    [ -f "$CONFIG_FILE" ] || return 0
+    while IFS= read -r _cline || [ -n "$_cline" ]; do
+        _cline="${_cline%"$_CR"}"
+        case "$_cline" in
+            "${_cgi_key}="*)
+                _cgi_val="${_cline#*=}"
+                eval "$_cgi_var=\"\$_cgi_val\""
+                return 0
                 ;;
         esac
     done < "$CONFIG_FILE"
@@ -195,36 +229,107 @@ cfg_set() {
     fi
 }
 
-json_str() {
-    # Fast path: zero forks for plain values without quotes, backslashes, tabs, or CR/LF.
-    # Avoid [[:cntrl:]] here because Android mksh does not support POSIX character classes reliably.
-    case "$1" in
-        '') printf '""'; return 0 ;;
+js_set() {
+    # Zero-fork, zero-heredoc, zero-subshell JSON string escaper -> sets global _JS.
+    _js_s="$1"
+    case "$_js_s" in
+        '') _JS='""'; return 0 ;;
         *\\*|*\"*|*"$_NL"*|*"$_CR"*|*"$_TAB"*) ;;
-        *) printf '"%s"' "$1"; return 0 ;;
+        *) _JS="\"$_js_s\""; return 0 ;;
     esac
-    # Single-awk fallback (toybox/mawk/gawk compatible — zero gsub backslash dialect quirks)
-    printf '%s' "$1" | awk '
-        BEGIN { ORS=""; first=1; print "\"" }
-        {
-            if (!first) printf "\\n"
-            first=0
-            line=$0
-            gsub(/\r/, "", line)
-            out=""
-            n=length(line)
-            for (i=1; i<=n; i++) {
-                c=substr(line, i, 1)
-                if (c == "\\") out=out "\\\\"
-                else if (c == "\"") out=out "\\\""
-                else if (c == "\t") out=out "\\t"
-                else if (c ~ /[\001-\010\013\014\016-\037]/) continue
-                else out=out c
-            }
-            printf "%s", out
-        }
-        END { print "\"" }
-    '
+    case "$_js_s" in
+        *\\*)
+            _js_rem="$_js_s"; _js_s=""
+            while :; do
+                case "$_js_rem" in
+                    *\\*) _js_s="${_js_s}${_js_rem%%\\*}\\\\"; _js_rem="${_js_rem#*\\}" ;;
+                    *) _js_s="${_js_s}${_js_rem}"; break ;;
+                esac
+            done
+            ;;
+    esac
+    case "$_js_s" in
+        *\"*)
+            _js_rem="$_js_s"; _js_s=""
+            while :; do
+                case "$_js_rem" in
+                    *\"*) _js_s="${_js_s}${_js_rem%%\"*}\\\""; _js_rem="${_js_rem#*\"}" ;;
+                    *) _js_s="${_js_s}${_js_rem}"; break ;;
+                esac
+            done
+            ;;
+    esac
+    case "$_js_s" in
+        *"$_CR"*)
+            _js_rem="$_js_s"; _js_s=""
+            while :; do
+                case "$_js_rem" in
+                    *"$_CR"*) _js_s="${_js_s}${_js_rem%%"$_CR"*}"; _js_rem="${_js_rem#*"$_CR"}" ;;
+                    *) _js_s="${_js_s}${_js_rem}"; break ;;
+                esac
+            done
+            ;;
+    esac
+    case "$_js_s" in
+        *"$_TAB"*)
+            _js_rem="$_js_s"; _js_s=""
+            while :; do
+                case "$_js_rem" in
+                    *"$_TAB"*) _js_s="${_js_s}${_js_rem%%"$_TAB"*}\\t"; _js_rem="${_js_rem#*"$_TAB"}" ;;
+                    *) _js_s="${_js_s}${_js_rem}"; break ;;
+                esac
+            done
+            ;;
+    esac
+    case "$_js_s" in
+        *"$_NL"*)
+            _js_rem="$_js_s"; _js_s=""
+            while :; do
+                case "$_js_rem" in
+                    *"$_NL"*) _js_s="${_js_s}${_js_rem%%"$_NL"*}\\n"; _js_rem="${_js_rem#*"$_NL"}" ;;
+                    *) _js_s="${_js_s}${_js_rem}"; break ;;
+                esac
+            done
+            ;;
+    esac
+    _JS="\"${_js_s}\""
+}
+
+json_str() {
+    js_set "$1"
+    printf '%s' "$_JS"
+}
+
+jkva() {
+    # Zero-fork, zero-printf JSON key:value appender into global _J
+    js_set "$2"
+    _J="${_J}\"${1}\":${_JS}"
+}
+
+jkv() {
+    js_set "$2"
+    out_line "\"$1\":${_JS}"
+}
+
+read_raw_into() {
+    # Zero-fork multi-line file reader -> sets variable $1 (no trailing newline, no cat fork)
+    _rri_var="$1"
+    _rri_file="$2"
+    eval "$_rri_var=\"\""
+    [ -r "$_rri_file" ] || return 1
+    _rri_buf=""
+    _rri_first=1
+    while IFS= read -r _rri_line || [ -n "$_rri_line" ]; do
+        _rri_line="${_rri_line%"$_CR"}"
+        if [ $_rri_first -eq 1 ]; then
+            _rri_buf="$_rri_line"
+            _rri_first=0
+        else
+            _rri_buf="${_rri_buf}${_NL}${_rri_line}"
+        fi
+    done < "$_rri_file" 2>/dev/null
+    eval "$_rri_var=\"\$_rri_buf\""
+    return 0
 }
 
 # Zero-fork monotonic-ish clock in centiseconds (10ms resolution) from /proc/uptime
@@ -307,7 +412,7 @@ write_node() {
         LAST_ERR="Node is not writable: $_path"
         return 13
     fi
-    _err="$(printf '%s\n' "$_val" > "$_path" 2>&1)"
+    _err="$(out_line "$_val" > "$_path" 2>&1)"
     _rc=$?
     if [ $_rc -ne 0 ]; then
         LAST_ERR="$_err"
@@ -324,8 +429,12 @@ write_json_result() {
     _applied="$4"
     _rc="$5"
     _msg="$6"
-    printf '{"ok":%s,"target":%s,"requested":%s,"applied":%s,"code":%d,"message":%s}\n' \
-        "$_ok" "$(json_str "$_target")" "$(json_str "$_requested")" "$(json_str "$_applied")" "$_rc" "$(json_str "$_msg")"
+    _J="{\"ok\":${_ok},"
+    jkva target "$_target"; _J="${_J},"
+    jkva requested "$_requested"; _J="${_J},"
+    jkva applied "$_applied"; _J="${_J},\"code\":${_rc},"
+    jkva message "$_msg"; _J="${_J}}"
+    out_line "$_J"
 }
 
 decode_kernel_err() {
@@ -424,7 +533,7 @@ read_soc_temp_mc() {
 
 daemon_running() {
     [ -f "$DAEMON_PID_FILE" ] || return 1
-    _pid="$(read_one "$DAEMON_PID_FILE")"
+    read_one_into _pid "$DAEMON_PID_FILE" || return 1
     is_uint "$_pid" || return 1
     kill -0 "$_pid" 2>/dev/null || return 1
     return 0
@@ -439,26 +548,32 @@ emit_thermal_zones_and_soc() {
         for _z in "$THERM_ZONE_DIR"/thermal_zone*; do
             [ -r "$_z/type" ] && [ -r "$_z/temp" ] || continue
             read_one_into _name "$_z/type" || continue
-            read_one_into _temp "$_z/temp" || continue
-            is_int "$_temp" || continue
-            if [ -z "$_soc_found" ] && [ "$_name" = "soc_max" ]; then
-                _soc_found="$_temp"
-            fi
-            # Keep relevant zones to stay fast and compact
+            # Filter BEFORE reading $_z/temp so slow unrelated sensors (modem/PA/wifi/cam) are never polled!
             case "$_name" in
                 soc_max|cpu*|gpu*|ap_ntc*|battery*|charger*|pmic*|skin*|ts_*|lvts*)
+                    read_one_into _temp "$_z/temp" || continue
+                    is_int "$_temp" || continue
+                    if [ -z "$_soc_found" ] && [ "$_name" = "soc_max" ]; then
+                        _soc_found="$_temp"
+                    fi
                     [ $_first -eq 1 ] || _zones_json="${_zones_json},"
                     _first=0
                     _zbase="${_z##*/}"
-                    _zones_json="${_zones_json}{\"zone\":\"${_zbase}\",\"type\":$(json_str "$_name"),\"temp_mc\":${_temp}}"
+                    js_set "$_name"
+                    _zones_json="${_zones_json}{\"zone\":\"${_zbase}\",\"type\":${_JS},\"temp_mc\":${_temp}}"
                     ;;
             esac
         done
     fi
     _zones_json="${_zones_json}]"
-    if [ -z "$_soc_found" ] && [ -r "$THERM_SYS_DIR/cpu_temp" ]; then
-        _soc_found="$(awk -F, '{ max=0; for(i=1;i<=NF;i++){ gsub(/[[:space:]]/,"",$i); if($i+0>max) max=$i+0 } if(max>0) print max }' "$THERM_SYS_DIR/cpu_temp" 2>/dev/null)"
-        is_int "$_soc_found" || _soc_found=""
+    if [ -z "$_soc_found" ] && read_one_into _ctraw "$THERM_SYS_DIR/cpu_temp"; then
+        _ct_max=0
+        _OLD_IFS="$IFS"; IFS=', 	'
+        for _ctv in $_ctraw; do
+            is_int "$_ctv" && [ "$_ctv" -gt "$_ct_max" ] && _ct_max="$_ctv"
+        done
+        IFS="$_OLD_IFS"
+        [ "$_ct_max" -gt 0 ] && _soc_found="$_ct_max"
     fi
 }
 
@@ -483,37 +598,29 @@ emit_eem_json() {
     # (up to 2000ms timeout + mdelay(5) in eem-dbg.c). Only invoke it on explicit eem/full scope!
     # eem_fast reads ONLY cached offset/clamp/disable strings from RAM (zero IPI).
     if [ "$_scope" = "eem" ] || [ "$_scope" = "full" ]; then
-        if [ "$_has_cur" = "true" ]; then
-            _cur_raw="$(read_raw "$EEM_DIR/eem_cur_volt" 2>/dev/null || true)"
-        fi
+        [ "$_has_cur" = "true" ] && read_raw_into _cur_raw "$EEM_DIR/eem_cur_volt" || true
     fi
     if [ "$_scope" = "eem" ] || [ "$_scope" = "eem_fast" ] || [ "$_scope" = "full" ]; then
-        if [ "$_has_offset" = "true" ]; then
-            _off_raw="$(read_raw "$EEM_DIR/eem_offset" 2>/dev/null || true)"
-        fi
-        if [ "$_has_clamp" = "true" ]; then
-            _clamp_raw="$(read_raw "$EEM_DIR/eem_setclamp" 2>/dev/null || true)"
-        fi
+        [ "$_has_offset" = "true" ] && read_raw_into _off_raw "$EEM_DIR/eem_offset" || true
+        [ "$_has_clamp" = "true" ] && read_raw_into _clamp_raw "$EEM_DIR/eem_setclamp" || true
         [ -r "$EEM_DIR/eem_disable" ] && read_one_into _dis_raw "$EEM_DIR/eem_disable" || true
         [ -r "$EEM_DIR/eem_sn_disable" ] && read_one_into _sndis_raw "$EEM_DIR/eem_sn_disable" || true
     fi
 
-    printf '{"available":%s,"has_offset":%s,"has_clamp":%s,"has_cur_volt":%s,' \
-        "$_avail" "$_has_offset" "$_has_clamp" "$_has_cur"
-    printf '"min_steps":-30,"max_steps":70,"mtk_max_steps":30,"step_mv":6.25,'
-    printf '"cur_volt_raw":%s,"offset_raw":%s,"clamp_raw":%s,' \
-        "$(json_str "$_cur_raw")" "$(json_str "$_off_raw")" "$(json_str "$_clamp_raw")"
-    printf '"eem_disable_raw":%s,"eem_sn_disable_raw":%s,' \
-        "$(json_str "$_dis_raw")" "$(json_str "$_sndis_raw")"
-    printf '"saved_offsets":[%s,%s,%s,%s],"saved_clamps":[%s,%s,%s,%s]}' \
-        "$(json_str "${_CC_eem_offset_0:-}")" \
-        "$(json_str "${_CC_eem_offset_1:-}")" \
-        "$(json_str "${_CC_eem_offset_2:-}")" \
-        "$(json_str "${_CC_eem_offset_3:-}")" \
-        "$(json_str "${_CC_eem_clamp_0:-}")" \
-        "$(json_str "${_CC_eem_clamp_1:-}")" \
-        "$(json_str "${_CC_eem_clamp_2:-}")" \
-        "$(json_str "${_CC_eem_clamp_3:-}")"
+    _J="${_J}{\"available\":${_avail},\"has_offset\":${_has_offset},\"has_clamp\":${_has_clamp},\"has_cur_volt\":${_has_cur},\"min_steps\":-30,\"max_steps\":70,\"mtk_max_steps\":30,\"step_mv\":6.25,"
+    jkva cur_volt_raw "$_cur_raw"; _J="${_J},"
+    jkva offset_raw "$_off_raw"; _J="${_J},"
+    jkva clamp_raw "$_clamp_raw"; _J="${_J},"
+    jkva eem_disable_raw "$_dis_raw"; _J="${_J},"
+    jkva eem_sn_disable_raw "$_sndis_raw"; _J="${_J},\"saved_offsets\":["
+    js_set "${_CC_eem_offset_0:-}"; _J="${_J}${_JS},"
+    js_set "${_CC_eem_offset_1:-}"; _J="${_J}${_JS},"
+    js_set "${_CC_eem_offset_2:-}"; _J="${_J}${_JS},"
+    js_set "${_CC_eem_offset_3:-}"; _J="${_J}${_JS}],\"saved_clamps\":["
+    js_set "${_CC_eem_clamp_0:-}"; _J="${_J}${_JS},"
+    js_set "${_CC_eem_clamp_1:-}"; _J="${_J}${_JS},"
+    js_set "${_CC_eem_clamp_2:-}"; _J="${_J}${_JS},"
+    js_set "${_CC_eem_clamp_3:-}"; _J="${_J}${_JS}]}"
 }
 
 emit_cpu_oc_json() {
@@ -529,20 +636,27 @@ emit_cpu_oc_json() {
         read_one_into _chk "$CPU_OC_DIR/check" || true
         case "$_scope" in
             overview|cpu|full)
-                _stat="$(read_raw "$CPU_OC_DIR/status" 2>/dev/null || true)"
-                [ "$_scope" = "overview" ] || _log="$(read_raw "$CPU_OC_DIR/log" 2>/dev/null || true)"
+                read_raw_into _stat "$CPU_OC_DIR/status" || true
+                [ "$_scope" = "overview" ] || read_raw_into _log "$CPU_OC_DIR/log" || true
                 ;;
         esac
     fi
-    printf '{"available":%s,"little_khz":%s,"big_khz":%s,"little_uv":%s,"big_uv":%s,"check":%s,"status_raw":%s,"log_raw":%s}' \
-        "$_avail" "$(json_str "$_lk")" "$(json_str "$_bk")" "$(json_str "$_lu")" "$(json_str "$_bu")" \
-        "$(json_str "$_chk")" "$(json_str "$_stat")" "$(json_str "$_log")"
+    _J="${_J}{\"available\":${_avail},"
+    jkva little_khz "$_lk"; _J="${_J},"
+    jkva big_khz "$_bk"; _J="${_J},"
+    jkva little_uv "$_lu"; _J="${_J},"
+    jkva big_uv "$_bu"; _J="${_J},"
+    jkva check "$_chk"; _J="${_J},"
+    jkva status_raw "$_stat"; _J="${_J},"
+    jkva log_raw "$_log"; _J="${_J}}"
 }
 
 emit_gpu_json() {
     _scope="${1:-full}"
     _avail="false"
     [ -d "$GPU_DIR" ] && [ -r "$GPU_DIR/volt_offset_steps" ] && _avail="true"
+    _has_oc="false"
+    [ -r "$GPU_DIR/oc_khz" ] && _has_oc="true"
     _vs=""; _khz=""; _uv=""; _stat=""; _gstat=""; _opp=""; _lim=""; _clk=""
     if [ "$_avail" = "true" ]; then
         read_one_into _vs "$GPU_DIR/volt_offset_steps" || true
@@ -550,25 +664,28 @@ emit_gpu_json() {
         read_one_into _uv "$GPU_DIR/oc_uv" || true
         case "$_scope" in
             overview|gpu|full)
-                _stat="$(read_raw "$GPU_DIR/oc_status" 2>/dev/null || true)"
+                read_raw_into _stat "$GPU_DIR/oc_status" || true
                 ;;
         esac
     fi
     case "$_scope" in
         gpu|full)
-            [ -r "$GPU_PROC_DIR/gpufreq_status" ] && _gstat="$(read_raw "$GPU_PROC_DIR/gpufreq_status" 2>/dev/null || true)"
-            [ -r "$GPU_PROC_DIR/gpu_working_opp_table" ] && _opp="$(read_raw "$GPU_PROC_DIR/gpu_working_opp_table" 2>/dev/null || true)"
-            [ -r "$GPU_PROC_DIR/limit_table" ] && _lim="$(read_raw "$GPU_PROC_DIR/limit_table" 2>/dev/null || true)"
+            [ -r "$GPU_PROC_DIR/gpufreq_status" ] && read_raw_into _gstat "$GPU_PROC_DIR/gpufreq_status" || true
+            [ -r "$GPU_PROC_DIR/gpu_working_opp_table" ] && read_raw_into _opp "$GPU_PROC_DIR/gpu_working_opp_table" || true
+            [ -r "$GPU_PROC_DIR/limit_table" ] && read_raw_into _lim "$GPU_PROC_DIR/limit_table" || true
             ;;
     esac
     read_one_into _clk "$GPU_SYS_CLOCK" || true
 
-    printf '{"available":%s,"has_oc":%s,"volt_offset_steps":%s,"oc_khz":%s,"oc_uv":%s,' \
-        "$_avail" "$( [ -r "$GPU_DIR/oc_khz" ] && printf true || printf false )" \
-        "$(json_str "$_vs")" "$(json_str "$_khz")" "$(json_str "$_uv")"
-    printf '"min_steps":-20,"max_steps":32,"step_mv":6.25,"max_khz":2000000,"max_uv":1100000,'
-    printf '"oc_status_raw":%s,"gpufreq_status_raw":%s,"opp_table_raw":%s,"limit_table_raw":%s,"gpu_clock_raw":%s}' \
-        "$(json_str "$_stat")" "$(json_str "$_gstat")" "$(json_str "$_opp")" "$(json_str "$_lim")" "$(json_str "$_clk")"
+    _J="${_J}{\"available\":${_avail},\"has_oc\":${_has_oc},"
+    jkva volt_offset_steps "$_vs"; _J="${_J},"
+    jkva oc_khz "$_khz"; _J="${_J},"
+    jkva oc_uv "$_uv"; _J="${_J},\"min_steps\":-20,\"max_steps\":32,\"step_mv\":6.25,\"max_khz\":2000000,\"max_uv\":1100000,"
+    jkva oc_status_raw "$_stat"; _J="${_J},"
+    jkva gpufreq_status_raw "$_gstat"; _J="${_J},"
+    jkva opp_table_raw "$_opp"; _J="${_J},"
+    jkva limit_table_raw "$_lim"; _J="${_J},"
+    jkva gpu_clock_raw "$_clk"; _J="${_J}}"
 }
 
 emit_thermal_json() {
@@ -606,26 +723,33 @@ emit_thermal_json() {
         _d_run="true"
         read_one_into _d_pid "$DAEMON_PID_FILE" || true
     fi
-    [ -r "$DAEMON_STATE_FILE" ] && _d_state="$(read_raw "$DAEMON_STATE_FILE" 2>/dev/null || true)"
-    _d_en="$(cfg_get thermal_maintain_enabled)"
-    _d_int="$(cfg_get thermal_maintain_interval)"
-    _d_cut="$(cfg_get thermal_safety_cutoff_mc)"
+    [ -r "$DAEMON_STATE_FILE" ] && read_raw_into _d_state "$DAEMON_STATE_FILE" || true
+    cfg_get_into _d_en thermal_maintain_enabled
+    cfg_get_into _d_int thermal_maintain_interval
+    cfg_get_into _d_cut thermal_safety_cutoff_mc
     [ -n "$_d_en" ] || _d_en="0"
     [ -n "$_d_int" ] || _d_int="15"
     [ -n "$_d_cut" ] || _d_cut="0"
 
-    printf '{"ttj_floor_available":%s,"ttj_floor_mc":%s,' "$_ttj_floor_avail" "$(json_str "$_ttj_floor")"
-    printf '"gpu_ceiling_available":%s,"gpu_ceiling_mc":%s,' "$_gpu_ceil_avail" "$(json_str "$_gpu_ceil")"
-    printf '"cpu_ceiling_available":%s,"cpu_ceiling_mc":%s,' "$_cpu_ceil_avail" "$(json_str "$_cpu_ceil")"
-    printf '"soc_max_mc":%s,"ttj":%s,"max_ttj":%s,"min_ttj":%s,' \
-        "$(json_str "$_soc_temp")" "$(json_str "$_ttj")" "$(json_str "$_max_ttj")" "$(json_str "$_min_ttj")"
-    printf '"cpu_info":%s,"gpu_info":%s,"is_cpu_limit":%s,"is_gpu_limit":%s,' \
-        "$(json_str "$_cpu_info")" "$(json_str "$_gpu_info")" "$(json_str "$_cpu_lim")" "$(json_str "$_gpu_lim")"
-    printf '"cpu_temp":%s,"target_tpcb":%s,' "$(json_str "$_cpu_temp")" "$(json_str "$_tpcb")"
-    printf '"maintain":{"enabled":%s,"running":%s,"pid":%s,"interval":%s,"safety_cutoff_mc":%s,"state":%s},' \
-        "$( [ "$_d_en" = "1" ] && printf true || printf false )" \
-        "$_d_run" "$(json_str "$_d_pid")" "$(json_str "$_d_int")" "$(json_str "$_d_cut")" "$(json_str "$_d_state")"
-    printf '"zones":%s}' "$_zones_json"
+    _me="false"; [ "$_d_en" = "1" ] && _me="true"
+    _J="${_J}{\"ttj_floor_available\":${_ttj_floor_avail},"
+    jkva ttj_floor_mc "$_ttj_floor"; _J="${_J},\"gpu_ceiling_available\":${_gpu_ceil_avail},"
+    jkva gpu_ceiling_mc "$_gpu_ceil"; _J="${_J},\"cpu_ceiling_available\":${_cpu_ceil_avail},"
+    jkva cpu_ceiling_mc "$_cpu_ceil"; _J="${_J},"
+    jkva soc_max_mc "$_soc_temp"; _J="${_J},"
+    jkva ttj "$_ttj"; _J="${_J},"
+    jkva max_ttj "$_max_ttj"; _J="${_J},"
+    jkva min_ttj "$_min_ttj"; _J="${_J},"
+    jkva cpu_info "$_cpu_info"; _J="${_J},"
+    jkva gpu_info "$_gpu_info"; _J="${_J},"
+    jkva is_cpu_limit "$_cpu_lim"; _J="${_J},"
+    jkva is_gpu_limit "$_gpu_lim"; _J="${_J},"
+    jkva cpu_temp "$_cpu_temp"; _J="${_J},"
+    jkva target_tpcb "$_tpcb"; _J="${_J},\"maintain\":{\"enabled\":${_me},\"running\":${_d_run},"
+    jkva pid "$_d_pid"; _J="${_J},"
+    jkva interval "$_d_int"; _J="${_J},"
+    jkva safety_cutoff_mc "$_d_cut"; _J="${_J},"
+    jkva state "$_d_state"; _J="${_J}},\"zones\":${_zones_json}}"
 }
 
 emit_network_json() {
@@ -639,12 +763,17 @@ emit_network_json() {
     read_one_into _tw "$NET_IPV4_DIR/tcp_tw_reuse" || true
     read_one_into _rmem "$NET_IPV4_DIR/tcp_rmem" || true
     read_one_into _wmem "$NET_IPV4_DIR/tcp_wmem" || true
-    printf '{"tcp_congestion":%s,"tcp_available":%s,"default_qdisc":%s,' \
-        "$(json_str "$_cc")" "$(json_str "$_avail_cc")" "$(json_str "$_qdisc")"
-    printf '"tcp_fastopen":%s,"tcp_ecn":%s,"tcp_mtu_probing":%s,' \
-        "$(json_str "$_tfo")" "$(json_str "$_ecn")" "$(json_str "$_mtu")"
-    printf '"tcp_slow_start_after_idle":%s,"tcp_tw_reuse":%s,"tcp_rmem":%s,"tcp_wmem":%s}' \
-        "$(json_str "$_ss")" "$(json_str "$_tw")" "$(json_str "$_rmem")" "$(json_str "$_wmem")"
+    _J="${_J}{"
+    jkva tcp_congestion "$_cc"; _J="${_J},"
+    jkva tcp_available "$_avail_cc"; _J="${_J},"
+    jkva default_qdisc "$_qdisc"; _J="${_J},"
+    jkva tcp_fastopen "$_tfo"; _J="${_J},"
+    jkva tcp_ecn "$_ecn"; _J="${_J},"
+    jkva tcp_mtu_probing "$_mtu"; _J="${_J},"
+    jkva tcp_slow_start_after_idle "$_ss"; _J="${_J},"
+    jkva tcp_tw_reuse "$_tw"; _J="${_J},"
+    jkva tcp_rmem "$_rmem"; _J="${_J},"
+    jkva tcp_wmem "$_wmem"; _J="${_J}}"
 }
 
 emit_vm_json() {
@@ -653,34 +782,53 @@ emit_vm_json() {
     read_one_into _db "$VM_DIR/dirty_background_ratio" || true
     read_one_into _dr "$VM_DIR/dirty_ratio" || true
     read_one_into _vc "$VM_DIR/vfs_cache_pressure" || true
-    _mt=""; _ma=""; _st=""; _sf=""; _zcomp=""
+    _mt=0; _ma=0; _st=0; _sf=0; _zcomp=""
     if [ -r "$MEMINFO_FILE" ]; then
-        set -- $(awk '/^MemTotal:/{mt=$2} /^MemAvailable:/{ma=$2} /^SwapTotal:/{st=$2} /^SwapFree:/{sf=$2} END{printf "%s %s %s %s", mt+0, ma+0, st+0, sf+0}' "$MEMINFO_FILE" 2>/dev/null)
-        _mt="${1:-}"; _ma="${2:-}"; _st="${3:-}"; _sf="${4:-}"
+        _mi_got=0
+        while IFS= read -r _ml || [ -n "$_ml" ]; do
+            case "$_ml" in
+                MemTotal:*)     set -- $_ml; _mt="${2:-0}"; _mi_got=$((_mi_got + 1)) ;;
+                MemAvailable:*) set -- $_ml; _ma="${2:-0}"; _mi_got=$((_mi_got + 1)) ;;
+                SwapTotal:*)    set -- $_ml; _st="${2:-0}"; _mi_got=$((_mi_got + 1)) ;;
+                SwapFree:*)     set -- $_ml; _sf="${2:-0}"; _mi_got=$((_mi_got + 1)) ;;
+            esac
+            [ "$_mi_got" -ge 4 ] && break
+        done < "$MEMINFO_FILE" 2>/dev/null
     fi
     read_one_into _zcomp "$ZRAM_DIR/comp_algorithm" || true
-    printf '{"swappiness":%s,"page_cluster":%s,"dirty_background_ratio":%s,"dirty_ratio":%s,"vfs_cache_pressure":%s,' \
-        "$(json_str "$_sw")" "$(json_str "$_pc")" "$(json_str "$_db")" "$(json_str "$_dr")" "$(json_str "$_vc")"
-    printf '"defaults":{"swappiness":%d,"page_cluster":%d,"dirty_background_ratio":%d,"dirty_ratio":%d},' \
-        "$HELIOS_VM_SWAPPINESS" "$HELIOS_VM_PAGE_CLUSTER" "$HELIOS_VM_DIRTY_BG" "$HELIOS_VM_DIRTY_RATIO"
-    printf '"mem_total_kb":%s,"mem_avail_kb":%s,"swap_total_kb":%s,"swap_free_kb":%s,"zram_comp":%s}' \
-        "$(json_str "$_mt")" "$(json_str "$_ma")" "$(json_str "$_st")" "$(json_str "$_sf")" "$(json_str "$_zcomp")"
+    _J="${_J}{"
+    jkva swappiness "$_sw"; _J="${_J},"
+    jkva page_cluster "$_pc"; _J="${_J},"
+    jkva dirty_background_ratio "$_db"; _J="${_J},"
+    jkva dirty_ratio "$_dr"; _J="${_J},"
+    jkva vfs_cache_pressure "$_vc"
+    _J="${_J},\"defaults\":{\"swappiness\":${HELIOS_VM_SWAPPINESS},\"page_cluster\":${HELIOS_VM_PAGE_CLUSTER},\"dirty_background_ratio\":${HELIOS_VM_DIRTY_BG},\"dirty_ratio\":${HELIOS_VM_DIRTY_RATIO}},"
+    jkva mem_total_kb "$_mt"; _J="${_J},"
+    jkva mem_avail_kb "$_ma"; _J="${_J},"
+    jkva swap_total_kb "$_st"; _J="${_J},"
+    jkva swap_free_kb "$_sf"; _J="${_J},"
+    jkva zram_comp "$_zcomp"; _J="${_J}}"
 }
 
-detect_primary_block_dev() {
+detect_primary_block_dev_into() {
+    eval "$1=\"\""
     for _cand in mmcblk0 sda vda; do
         if [ -d "$BLOCK_DIR/$_cand/queue" ]; then
-            printf '%s' "$_cand"
+            eval "$1=\"\$_cand\""
             return 0
         fi
     done
-    printf ''
     return 1
+}
+
+detect_primary_block_dev() {
+    detect_primary_block_dev_into _dpbd || return 1
+    out_line "$_dpbd"
 }
 
 emit_battery_json() {
     if [ ! -d "$BATTERY_DIR" ]; then
-        printf '{"available":false}'
+        _J="${_J}{\"available\":false}"
         return
     fi
     read_one_into _cap "$BATTERY_DIR/capacity" || true
@@ -690,9 +838,14 @@ emit_battery_json() {
     read_one_into _sts "$BATTERY_DIR/status" || true
     read_one_into _hlt "$BATTERY_DIR/health" || true
     read_one_into _cyc "$BATTERY_DIR/cycle_count" || true
-    printf '{"available":true,"capacity":%s,"temp_dc":%s,"voltage_uv":%s,"current_ua":%s,"status":%s,"health":%s,"cycle_count":%s}' \
-        "$(json_str "$_cap")" "$(json_str "$_tmp")" "$(json_str "$_vlt")" "$(json_str "$_cur")" \
-        "$(json_str "$_sts")" "$(json_str "$_hlt")" "$(json_str "$_cyc")"
+    _J="${_J}{\"available\":true,"
+    jkva capacity "$_cap"; _J="${_J},"
+    jkva temp_dc "$_tmp"; _J="${_J},"
+    jkva voltage_uv "$_vlt"; _J="${_J},"
+    jkva current_ua "$_cur"; _J="${_J},"
+    jkva status "$_sts"; _J="${_J},"
+    jkva health "$_hlt"; _J="${_J},"
+    jkva cycle_count "$_cyc"; _J="${_J}}"
 }
 
 emit_cpufreq_json() {
@@ -701,7 +854,9 @@ emit_cpufreq_json() {
         set -- $_lraw
         _load="${1:-} ${2:-} ${3:-}"
     fi
-    printf '{"loadavg":%s,"policies":[' "$(json_str "$_load")"
+    _J="${_J}{"
+    jkva loadavg "$_load"
+    _J="${_J},\"policies\":["
     _first=1
     if [ -d "$CPUFREQ_DIR" ]; then
         for _p in "$CPUFREQ_DIR"/policy*; do
@@ -716,21 +871,26 @@ emit_cpufreq_json() {
             read_one_into _gov "$_p/scaling_governor" || true
             read_one_into _agov "$_p/scaling_available_governors" || true
             read_one_into _cpus "$_p/related_cpus" || true
-            [ $_first -eq 1 ] || printf ','
+            [ $_first -eq 1 ] || _J="${_J},"
             _first=0
-            printf '{"id":%d,"name":%s,"cpus":%s,"cur_khz":%s,"min_khz":%s,"max_khz":%s,"hw_max_khz":%s,"governor":%s,"available_governors":%s}' \
-                "$_pid" "$(json_str "$_pname")" "$(json_str "$_cpus")" "$(json_str "$_cur")" \
-                "$(json_str "$_min")" "$(json_str "$_max")" "$(json_str "$_cmax")" \
-                "$(json_str "$_gov")" "$(json_str "$_agov")"
+            _J="${_J}{\"id\":${_pid},"
+            jkva name "$_pname"; _J="${_J},"
+            jkva cpus "$_cpus"; _J="${_J},"
+            jkva cur_khz "$_cur"; _J="${_J},"
+            jkva min_khz "$_min"; _J="${_J},"
+            jkva max_khz "$_max"; _J="${_J},"
+            jkva hw_max_khz "$_cmax"; _J="${_J},"
+            jkva governor "$_gov"; _J="${_J},"
+            jkva available_governors "$_agov"; _J="${_J}}"
         done
     fi
-    printf ']}'
+    _J="${_J}]}"
 }
 
 emit_storage_json() {
-    _dev="$(detect_primary_block_dev || true)"
+    detect_primary_block_dev_into _dev || true
     if [ -z "$_dev" ]; then
-        printf '{"available":false}'
+        _J="${_J}{\"available\":false}"
         return
     fi
     read_one_into _sched_raw "$BLOCK_DIR/$_dev/queue/scheduler" || true
@@ -751,21 +911,26 @@ emit_storage_json() {
             _avail_sched="${_avail_sched} ${_clean}"
         fi
     done
-    printf '{"available":true,"device":%s,"scheduler":%s,"available_schedulers":%s,"read_ahead_kb":%s}' \
-        "$(json_str "$_dev")" "$(json_str "$_cur_sched")" "$(json_str "$_avail_sched")" "$(json_str "$_ra")"
+    _J="${_J}{\"available\":true,"
+    jkva device "$_dev"; _J="${_J},"
+    jkva scheduler "$_cur_sched"; _J="${_J},"
+    jkva available_schedulers "$_avail_sched"; _J="${_J},"
+    jkva read_ahead_kb "$_ra"; _J="${_J}}"
 }
 
 emit_config_json() {
     [ "$_CFG_CACHE_LOADED" -eq 1 ] || load_cfg_cache
-    _safe="$(cfg_get apply_safe_on_boot)"
-    _oc="$(cfg_get apply_oc_on_boot)"
+    cfg_get_into _safe apply_safe_on_boot
+    cfg_get_into _oc apply_oc_on_boot
     read_one_into _guard "$BOOT_GUARD_FILE" || _guard="0"
-    _notice="$(read_raw "$BOOT_NOTICE_FILE" 2>/dev/null || true)"
+    _notice=""
+    [ -r "$BOOT_NOTICE_FILE" ] && read_raw_into _notice "$BOOT_NOTICE_FILE" || true
     is_uint "$_guard" || _guard="0"
-    printf '{"apply_safe_on_boot":%s,"apply_oc_on_boot":%s,"boot_guard_count":%d,"boot_notice":%s,"saved":{%s}}' \
-        "$( [ "$_safe" = "1" ] && printf true || printf false )" \
-        "$( [ "$_oc" = "1" ] && printf true || printf false )" \
-        "$_guard" "$(json_str "$_notice")" "$_cfg_saved_json"
+    _sb="false"; [ "$_safe" = "1" ] && _sb="true"
+    _ob="false"; [ "$_oc" = "1" ] && _ob="true"
+    _J="${_J}{\"apply_safe_on_boot\":${_sb},\"apply_oc_on_boot\":${_ob},\"boot_guard_count\":${_guard},"
+    jkva boot_notice "$_notice"
+    _J="${_J},\"saved\":{${_cfg_saved_json}}}"
 }
 
 DEV_CACHE_FILE="${CONFIG_DIR}/device_info.cache"
@@ -813,7 +978,7 @@ load_dev_cache() {
     fi
 }
 
-cmd_status() {
+build_status_json() {
     _scope="${1:-full}"
     now_cs; _t_start=$_NOW_CS
     ensure_config_dir >/dev/null 2>&1 || true
@@ -830,59 +995,76 @@ cmd_status() {
         _uptime="${_uptime%%.*}"
     fi
 
-    printf '{"ok":true,"mock":%s,"scope":%s,' "$( [ -n "$SYS_ROOT" ] && printf true || printf false )" "$(json_str "$_scope")"
-    printf '"device":{"kernel":%s,"is_helios":%s,"model":%s,"device":%s,"android":%s,"root_manager":%s,"selinux":%s,"uptime_s":%s},' \
-        "$(json_str "$_kern")" "$_is_helios" "$(json_str "$_model")" "$(json_str "$_device")" \
-        "$(json_str "$_android")" "$(json_str "$_rootmgr")" "$(json_str "$_selinux")" "$(json_str "$_uptime")"
-    printf '"cpu_oc":'; emit_cpu_oc_json "$_scope"; printf ','
+    _mock="false"; [ -n "$SYS_ROOT" ] && _mock="true"
+    _J="{\"ok\":true,\"mock\":${_mock},"
+    jkva scope "$_scope"
+    _J="${_J},\"device\":{"
+    jkva kernel "$_kern"; _J="${_J},\"is_helios\":${_is_helios},"
+    jkva model "$_model"; _J="${_J},"
+    jkva device "$_device"; _J="${_J},"
+    jkva android "$_android"; _J="${_J},"
+    jkva root_manager "$_rootmgr"; _J="${_J},"
+    jkva selinux "$_selinux"; _J="${_J},"
+    jkva uptime_s "$_uptime"; _J="${_J}},\"cpu_oc\":"
+    emit_cpu_oc_json "$_scope"; _J="${_J},\"cpufreq\":"
     now_cs; _t_cpu_oc=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
-    printf '"cpufreq":'; emit_cpufreq_json; printf ','
+    emit_cpufreq_json; _J="${_J},\"eem\":"
     now_cs; _t_cpufreq=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
-    printf '"eem":'; emit_eem_json "$_scope"; printf ','
+    emit_eem_json "$_scope"; _J="${_J},\"gpu\":"
     now_cs; _t_eem=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
-    printf '"gpu":'; emit_gpu_json "$_scope"; printf ','
+    emit_gpu_json "$_scope"
     now_cs; _t_gpu=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
     case "$_scope" in
         overview|thermal|full)
-            printf '"thermal":'; emit_thermal_json; printf ','
+            _J="${_J},\"thermal\":"
+            emit_thermal_json
             ;;
         *)
-            printf '"thermal":null,'
+            _J="${_J},\"thermal\":null"
             ;;
     esac
     now_cs; _t_therm=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
     case "$_scope" in
         overview|full)
-            printf '"battery":'; emit_battery_json; printf ','
+            _J="${_J},\"battery\":"
+            emit_battery_json
             ;;
         *)
-            printf '"battery":null,'
+            _J="${_J},\"battery\":null"
             ;;
     esac
     now_cs; _t_batt=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
     case "$_scope" in
         overview|network|full)
-            printf '"storage":'; emit_storage_json; printf ','
+            _J="${_J},\"storage\":"
+            emit_storage_json
             ;;
         *)
-            printf '"storage":null,'
+            _J="${_J},\"storage\":null"
             ;;
     esac
     now_cs; _t_stor=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
     case "$_scope" in
         overview|network|full)
-            printf '"network":'; emit_network_json; printf ','
-            printf '"vm":'; emit_vm_json; printf ','
+            _J="${_J},\"network\":"
+            emit_network_json
+            _J="${_J},\"vm\":"
+            emit_vm_json
             ;;
         *)
-            printf '"network":null,"vm":null,'
+            _J="${_J},\"network\":null,\"vm\":null"
             ;;
     esac
     now_cs; _t_netvm=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
-    printf '"config":'; emit_config_json
+    _J="${_J},\"config\":"
+    emit_config_json
     now_cs; _t_total=$(( (_NOW_CS - _t_start) * 10 ))
-    printf ',"timings_ms":{"dev":%d,"cpu_oc":%d,"cpufreq":%d,"eem":%d,"gpu":%d,"thermal":%d,"battery":%d,"storage":%d,"net_vm":%d,"total":%d}}\n' \
-        "$_t_dev" "$_t_cpu_oc" "$_t_cpufreq" "$_t_eem" "$_t_gpu" "$_t_therm" "$_t_batt" "$_t_stor" "$_t_netvm" "$_t_total"
+    _J="${_J},\"timings_ms\":{\"dev\":${_t_dev},\"cpu_oc\":${_t_cpu_oc},\"cpufreq\":${_t_cpufreq},\"eem\":${_t_eem},\"gpu\":${_t_gpu},\"thermal\":${_t_therm},\"battery\":${_t_batt},\"storage\":${_t_stor},\"net_vm\":${_t_netvm},\"total\":${_t_total}}}"
+}
+
+cmd_status() {
+    build_status_json "$@"
+    out_line "$_J"
 }
 
 # --- Individual writers (strictly validated) ---
@@ -1723,6 +1905,214 @@ cmd_apply_preset() {
     esac
 }
 
+# --- Validated all-or-nothing-preflight CPU/GPU tuning presets ---
+# The WebUI sends all nine key=value pairs. Missing optional nodes are allowed only
+# when their target is zero; a required nonzero target fails before any write.
+tuning_node_for_key() {
+    case "$1" in
+        cpu_little_khz)  _TUNE_NODE="$CPU_OC_DIR/little_khz" ;;
+        cpu_big_khz)     _TUNE_NODE="$CPU_OC_DIR/big_khz" ;;
+        cpu_little_uv)   _TUNE_NODE="$CPU_OC_DIR/little_uv" ;;
+        cpu_big_uv)      _TUNE_NODE="$CPU_OC_DIR/big_uv" ;;
+        eem_offset_0|eem_offset_1) _TUNE_NODE="$EEM_DIR/eem_offset" ;;
+        gpu_volt_steps)  _TUNE_NODE="$GPU_DIR/volt_offset_steps" ;;
+        gpu_oc_khz)      _TUNE_NODE="$GPU_DIR/oc_khz" ;;
+        gpu_oc_uv)       _TUNE_NODE="$GPU_DIR/oc_uv" ;;
+        *)               _TUNE_NODE="" ;;
+    esac
+    [ -n "$_TUNE_NODE" ]
+}
+
+validate_tuning_value() {
+    _TVV_KEY="$1"
+    _TVV_VAL="$2"
+    case "$_TVV_KEY" in
+        cpu_little_khz)
+            _TUNE_EXPECT="0 or 2000000..3500000 kHz"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 3500000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 2000000 ] || return 1
+            ;;
+        cpu_big_khz)
+            _TUNE_EXPECT="0 or 2200000..3500000 kHz"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 3500000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 2200000 ] || return 1
+            ;;
+        cpu_little_uv)
+            _TUNE_EXPECT="0 or 812500..1200000 uV"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 1200000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 812500 ] || return 1
+            ;;
+        cpu_big_uv)
+            _TUNE_EXPECT="0 or 762500..1200000 uV"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 1200000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 762500 ] || return 1
+            ;;
+        eem_offset_0|eem_offset_1)
+            _TUNE_EXPECT="-30..70 EEM steps"
+            is_int "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -ge -30 ] && [ "$_TVV_VAL" -le 70 ] || return 1
+            ;;
+        gpu_volt_steps)
+            _TUNE_EXPECT="-20..32 GPU voltage steps"
+            is_int "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -ge -20 ] && [ "$_TVV_VAL" -le 32 ] || return 1
+            ;;
+        gpu_oc_khz)
+            _TUNE_EXPECT="0 or 1100000..2000000 kHz"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 2000000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 1100000 ] || return 1
+            ;;
+        gpu_oc_uv)
+            _TUNE_EXPECT="0 or 550000..1100000 uV (row minimum may be higher)"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 1100000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 550000 ] || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+apply_tuning_pair() {
+    _AP_KEY="$1"
+    _AP_VAL="$2"
+    shift 2
+    tuning_node_for_key "$_AP_KEY" || return 1
+    # Zero means stock/automatic. Do not require an optional interface just to
+    # write zero to a node that does not exist on this firmware.
+    if [ ! -e "$_TUNE_NODE" ] && [ "$_AP_VAL" = "0" ]; then return 0; fi
+    _AP_OUT="$("$@" 2>/dev/null)"
+    _AP_RC=$?
+    if [ "$_AP_RC" -ne 0 ]; then
+        _PRESET_FAIL_KEY="$_AP_KEY"
+        _PRESET_FAIL_VAL="$_AP_VAL"
+        _PRESET_FAIL_RC="$_AP_RC"
+        _PRESET_FAIL_MSG="$_AP_OUT"
+        return 1
+    fi
+    return 0
+}
+
+apply_tuning_stage() {
+    _ATS_STAGE="$1"
+    shift
+    for _ATS_KV in "$@"; do
+        _ATS_KEY="${_ATS_KV%%=*}"
+        _ATS_VAL="${_ATS_KV#*=}"
+        case "$_ATS_STAGE:$_ATS_KEY" in
+            reset:cpu_little_khz)
+                apply_tuning_pair "$_ATS_KEY" 0 cmd_set_cpu_oc little_khz 0 || return 1
+                ;;
+            reset:cpu_big_khz)
+                apply_tuning_pair "$_ATS_KEY" 0 cmd_set_cpu_oc big_khz 0 || return 1
+                ;;
+            reset:gpu_oc_khz)
+                apply_tuning_pair "$_ATS_KEY" 0 cmd_set_gpu oc_khz 0 || return 1
+                ;;
+            voltage:cpu_little_uv)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_cpu_oc little_uv "$_ATS_VAL" || return 1
+                ;;
+            voltage:cpu_big_uv)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_cpu_oc big_uv "$_ATS_VAL" || return 1
+                ;;
+            voltage:eem_offset_0)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_eem offset 0 "$_ATS_VAL" || return 1
+                ;;
+            voltage:eem_offset_1)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_eem offset 1 "$_ATS_VAL" || return 1
+                ;;
+            voltage:gpu_volt_steps)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_gpu volt_offset_steps "$_ATS_VAL" || return 1
+                ;;
+            voltage:gpu_oc_uv)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_gpu oc_uv "$_ATS_VAL" || return 1
+                ;;
+            clock:cpu_little_khz)
+                [ "$_ATS_VAL" = "0" ] && continue
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_cpu_oc little_khz "$_ATS_VAL" || return 1
+                ;;
+            clock:cpu_big_khz)
+                [ "$_ATS_VAL" = "0" ] && continue
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_cpu_oc big_khz "$_ATS_VAL" || return 1
+                ;;
+            clock:gpu_oc_khz)
+                [ "$_ATS_VAL" = "0" ] && continue
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_gpu oc_khz "$_ATS_VAL" || return 1
+                ;;
+        esac
+    done
+    return 0
+}
+
+cmd_preset_apply_failed() {
+    _PF_KEY="$_PRESET_FAIL_KEY"
+    _PF_VAL="$_PRESET_FAIL_VAL"
+    _PF_RC="$_PRESET_FAIL_RC"
+    _PF_DETAIL="$(printf '%s' "$_PRESET_FAIL_MSG" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')"
+    [ -n "$_PF_DETAIL" ] || _PF_DETAIL="Kernel write failed."
+    # A rejected voltage/clock must not leave a partial OC behind. Voltage and
+    # EEM readback still needs verification because those writes are not rolled back.
+    cmd_set_cpu_oc little_khz 0 >/dev/null 2>&1 || true
+    cmd_set_cpu_oc big_khz 0 >/dev/null 2>&1 || true
+    cmd_set_gpu oc_khz 0 >/dev/null 2>&1 || true
+    write_json_result false "preset.$_PF_KEY" "$_PF_VAL" "stock_clocks" "$_PF_RC" "Preset stopped at $_PF_KEY: $_PF_DETAIL CPU/GPU clocks were returned to stock; verify voltage/EEM readback."
+    return 1
+}
+
+cmd_apply_tuning_preset() {
+    if [ "$#" -ne 9 ]; then
+        write_json_result false "preset" "cpu_gpu" "" 22 "Expected all 9 CPU/GPU tuning key=value pairs."
+        return 1
+    fi
+    _TUNE_SEEN=" "
+    for _kv in "$@"; do
+        case "$_kv" in
+            *=*) _k="${_kv%%=*}"; _v="${_kv#*=}" ;;
+            *) write_json_result false "preset" "$_kv" "" 22 "Expected key=value tuning pairs."; return 1 ;;
+        esac
+        case "$_TUNE_SEEN" in
+            *" $_k "*) write_json_result false "preset.$_k" "$_v" "" 22 "Duplicate tuning key: $_k"; return 1 ;;
+        esac
+        if ! tuning_node_for_key "$_k"; then
+            write_json_result false "preset.$_k" "$_v" "" 22 "Unknown tuning key: $_k"
+            return 1
+        fi
+        if ! validate_tuning_value "$_k" "$_v"; then
+            write_json_result false "preset.$_k" "$_v" "" 22 "Invalid $_k value. Expected ${_TUNE_EXPECT:-a supported tuning key}."
+            return 1
+        fi
+        if [ ! -e "$_TUNE_NODE" ]; then
+            if [ "$_v" != "0" ]; then
+                write_json_result false "preset.$_k" "$_v" "" 127 "Required node is missing: $_TUNE_NODE"
+                return 1
+            fi
+        elif [ ! -w "$_TUNE_NODE" ]; then
+            write_json_result false "preset.$_k" "$_v" "" 13 "Node is not writable: $_TUNE_NODE"
+            return 1
+        fi
+        _TUNE_SEEN="${_TUNE_SEEN}$_k "
+    done
+    for _TUNE_REQ in cpu_little_khz cpu_big_khz cpu_little_uv cpu_big_uv eem_offset_0 eem_offset_1 gpu_volt_steps gpu_oc_khz gpu_oc_uv; do
+        case "$_TUNE_SEEN" in
+            *" $_TUNE_REQ "*) ;;
+            *) write_json_result false "preset.$_TUNE_REQ" "" "" 22 "Missing required tuning key: $_TUNE_REQ"; return 1 ;;
+        esac
+    done
+
+    _PRESET_FAIL_KEY=""
+    _PRESET_FAIL_MSG=""
+    # Safe transition: stock clocks -> voltage/EEM targets -> requested clocks.
+    apply_tuning_stage reset "$@" || { cmd_preset_apply_failed; return 1; }
+    apply_tuning_stage voltage "$@" || { cmd_preset_apply_failed; return 1; }
+    apply_tuning_stage clock "$@" || { cmd_preset_apply_failed; return 1; }
+    write_json_result true "preset" "cpu_gpu" "9_values" 0 "Applied all 9 tuning values. Clocks transitioned through stock; verify OC/EEM readback and temperatures."
+}
+
 cmd_set_vm_all() {
     _vm_all_ok=1
     if [ $# -lt 5 ]; then
@@ -1765,32 +2155,31 @@ cmd_bench() {
     now_cs; _rep="${_rep}
 dev_cache: $(( (_NOW_CS - _b0) * 10 )) ms (rootmgr=$_rootmgr, model=$_model)"; _b0=$_NOW_CS
 
-    emit_cpu_oc_json cpu >/dev/null
+    _J=""; emit_cpu_oc_json cpu
     now_cs; _rep="${_rep}
 cpu_oc (status+log): $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
 
-    emit_cpufreq_json >/dev/null
+    _J=""; emit_cpufreq_json
     now_cs; _rep="${_rep}
 cpufreq (policies): $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
 
-    emit_eem_json eem_fast >/dev/null
+    _J=""; emit_eem_json eem_fast
     now_cs; _rep="${_rep}
 eem_fast (cached RAM): $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
 
-    emit_gpu_json gpu >/dev/null
+    _J=""; emit_gpu_json gpu
     now_cs; _rep="${_rep}
 gpu (full tables): $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
 
-    emit_battery_json >/dev/null
+    _J=""; emit_battery_json
     now_cs; _rep="${_rep}
 battery: $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
 
-    emit_storage_json >/dev/null
+    _J=""; emit_storage_json
     now_cs; _rep="${_rep}
 storage: $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
 
-    emit_network_json >/dev/null
-    emit_vm_json >/dev/null
+    _J=""; emit_network_json; emit_vm_json
     now_cs; _rep="${_rep}
 net+vm: $(( (_NOW_CS - _b0) * 10 )) ms"; _b0=$_NOW_CS
 
@@ -1815,14 +2204,17 @@ thermal_zones (${_tz_cnt} zones): $(( (_NOW_CS - _b0) * 10 )) ms${_tz_slow}"
 
     if [ "${1:-}" = "full" ] && [ -r "$EEM_DIR/eem_cur_volt" ]; then
         now_cs; _b0=$_NOW_CS
-        read_raw "$EEM_DIR/eem_cur_volt" >/dev/null 2>&1 || true
+        read_raw_into _cv_tmp "$EEM_DIR/eem_cur_volt" || true
         now_cs; _rep="${_rep}
 eem_cur_volt (MCUPM IPI): $(( (_NOW_CS - _b0) * 10 )) ms"
     else
         _rep="${_rep}
 eem_cur_volt: skipped (pass 'bench full' to probe MCUPM IPI)"
     fi
-    printf '{"ok":true,"report":%s}\n' "$(json_str "$_rep")"
+    _J='{"ok":true,'
+    jkva report "$_rep"
+    _J="${_J}}"
+    out_line "$_J"
 }
 
 dispatch_cmd() {
@@ -1833,6 +2225,7 @@ dispatch_cmd() {
         summary)            cmd_summary ;;
         bench)              cmd_bench "$@" ;;
         apply-preset)       cmd_apply_preset "$@" ;;
+        apply-tuning-preset) cmd_apply_tuning_preset "$@" ;;
         set-cpu-oc)         cmd_set_cpu_oc "$@" ;;
         set-eem)            cmd_set_eem "$@" ;;
         set-gpu)            cmd_set_gpu "$@" ;;
@@ -1854,12 +2247,15 @@ dispatch_cmd() {
         daemon-stop)        stop_daemon && write_json_result true "daemon" "stop" "stopped" 0 "Thermal maintain daemon stopped." ;;
         daemon-tick)        thermal_maintain_tick && write_json_result true "daemon" "tick" "ok" 0 "Tick complete." ;;
         daemon-loop)        cmd_daemon_loop ;;
-        daemon-log)         printf '{"ok":true,"log":%s}\n' "$(json_str "$(tail -n 60 "$DAEMON_LOG_FILE" 2>/dev/null || printf 'No daemon logs yet.')")" ;;
+        daemon-log)         _dlog="$(tail -n 60 "$DAEMON_LOG_FILE" 2>/dev/null || out_line 'No daemon logs yet.')"; _J='{"ok":true,'; jkva log "$_dlog"; _J="${_J}}"; out_line "$_J" ;;
         boot-apply)         cmd_boot_apply ;;
         boot-mark-ok)       cmd_boot_mark_ok ;;
-        export-config)      ensure_config_dir >/dev/null 2>&1; emit_config_json; printf '\n' ;;
+        export-config)      ensure_config_dir >/dev/null 2>&1; _J=""; emit_config_json; out_line "$_J" ;;
         *)
-            printf '{"ok":false,"code":22,"message":%s}\n' "$(json_str "Unknown command: $_dcmd")"
+            _J='{"ok":false,"code":22,'
+            jkva message "Unknown command: $_dcmd"
+            _J="${_J}}"
+            out_line "$_J"
             return 1
             ;;
     esac
@@ -1877,10 +2273,10 @@ if [ "$_cmd" = "run-refresh" ]; then
     _res_rc=$?
     now_cs; _cmd_ms=$(( (_NOW_CS - _rr0) * 10 ))
     [ -n "$_res_json" ] || _res_json='{"ok":false,"message":"Empty command output"}'
-    printf '{"result":%s,"cmd_ms":%d,"status":' "$_res_json" "$_cmd_ms"
     _CFG_CACHE_LOADED=0
-    cmd_status "$_rscope"
-    printf '}\n'
+    _J=""
+    build_status_json "$_rscope"
+    out_line "{\"result\":${_res_json},\"cmd_ms\":${_cmd_ms},\"status\":${_J}}"
     exit $_res_rc
 fi
 

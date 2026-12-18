@@ -4,6 +4,7 @@
 
   const bridge = window.HeliosBridge;
   const P = window.HeliosParsers;
+  const PS = window.HeliosPresets;
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -28,6 +29,7 @@
     'kyber': 'Latency-target NVMe/flash'
   };
   const VISUAL_DEFAULTS = {
+    liveBlur: true,
     bgBlur: 18,
     cardBlur: 16,
     dim: 52,
@@ -40,6 +42,7 @@
     cpu: ['CPU OC & Voltage', 'helioz_cpu_oc · live freqs & governors'],
     eem: ['EEM Steps & Curves', 'cpuhvfs.ko · 6.25 mV/step · banks 0..3'],
     gpu: ['GPU Voltage & OC', 'mtk_gpufreq_mt6789 · Mali-G57'],
+    presets: ['CPU & GPU Presets', 'Create, apply, import & export tuning recipes'],
     thermal: ['Thermal Control', 'ttj_floor_mc, ceilings & maintain daemon'],
     network: ['Network, I/O & VM', 'TCP, qdisc, block scheduler & RAM'],
     settings: ['Config & Visual Studio', 'Live blur, boot guard & diagnostics']
@@ -59,7 +62,14 @@
     gpuOppOpen: false,
     gpuLimOpen: false,
     dirtySliders: new Set(),
-    visual: Object.assign({}, VISUAL_DEFAULTS)
+    visual: Object.assign({}, VISUAL_DEFAULTS),
+    customPresets: [],
+    selectedPresetId: 'starter-a',
+    activePresetId: null,
+    presetView: 'library',
+    editingPresetId: null,
+    presetConfirmation: null,
+    presetTransferMode: 'export'
   };
 
   /* ---------------- Visual Studio & Live Blur ---------------- */
@@ -79,10 +89,15 @@
 
   function applyVisual() {
     const r = document.documentElement.style;
-    r.setProperty('--bg-blur', `${state.visual.bgBlur}px`);
-    r.setProperty('--card-blur', `${state.visual.cardBlur}px`);
+    const liveBlur = state.visual.liveBlur !== false;
+    const bgBlur = liveBlur ? Number(state.visual.bgBlur) || 0 : 0;
+    const cardBlur = liveBlur ? Number(state.visual.cardBlur) || 0 : 0;
+    r.setProperty('--bg-blur', `${bgBlur}px`);
+    r.setProperty('--card-blur', `${cardBlur}px`);
+    r.setProperty('--chrome-blur', `${cardBlur}px`);
     r.setProperty('--bg-brightness', (state.visual.dim / 100).toFixed(2));
-    document.documentElement.dataset.cardBlur = state.visual.cardBlur > 0 ? 'on' : 'off';
+    document.documentElement.dataset.cardBlur = cardBlur > 0 ? 'on' : 'off';
+    document.documentElement.dataset.liveBlur = liveBlur ? 'on' : 'off';
     const amb = $('ambientBg');
     if (amb) amb.classList.toggle('disabled', !state.visual.backdrop);
     const canvas = $('heroFxCanvas');
@@ -91,6 +106,7 @@
     if ($('fxBgBlurSlider')) { $('fxBgBlurSlider').value = state.visual.bgBlur; $('fxBgBlurVal').textContent = `${state.visual.bgBlur} px`; }
     if ($('fxCardBlurSlider')) { $('fxCardBlurSlider').value = state.visual.cardBlur; $('fxCardBlurVal').textContent = `${state.visual.cardBlur} px`; }
     if ($('fxDimSlider')) { $('fxDimSlider').value = state.visual.dim; $('fxDimVal').textContent = `${state.visual.dim}%`; }
+    if ($('fxLiveBlurToggle')) $('fxLiveBlurToggle').checked = liveBlur;
     if ($('fxParticlesToggle')) $('fxParticlesToggle').checked = !!state.visual.particles;
     if ($('fxTiltToggle')) $('fxTiltToggle').checked = !!state.visual.tilt;
     if ($('fxBackdropToggle')) $('fxBackdropToggle').checked = !!state.visual.backdrop;
@@ -275,7 +291,7 @@
 
   function scopeForTab(tab) {
     if (tab === 'eem') return 'eem_fast';
-    if (tab === 'cpu' || tab === 'gpu' || tab === 'thermal' || tab === 'network' || tab === 'settings') return tab;
+    if (tab === 'cpu' || tab === 'gpu' || tab === 'presets' || tab === 'thermal' || tab === 'network' || tab === 'settings') return tab;
     return 'overview';
   }
 
@@ -344,7 +360,7 @@
     if (state.status) renderActiveTab(state.status);
     // Lazily fetch cached RAM-only scope when switching tabs (NEVER auto-triggers MCUPM IPI!)
     const sc = scopeForTab(tab);
-    if (sc === 'eem_fast' || sc === 'gpu' || sc === 'cpu') {
+    if (sc === 'eem_fast' || sc === 'gpu' || sc === 'cpu' || sc === 'presets') {
       const age = Date.now() - (state.lastScopeFetched[sc] || 0);
       if (age > 6000) refresh(true, false, sc);
     }
@@ -422,6 +438,7 @@
     else if (state.tab === 'cpu') renderCpu(s);
     else if (state.tab === 'eem') renderEem(s);
     else if (state.tab === 'gpu') renderGpu(s);
+    else if (state.tab === 'presets') renderPresets(s);
     else if (state.tab === 'thermal') renderThermal(s);
     else if (state.tab === 'network') renderNetwork(s);
     else if (state.tab === 'settings') renderSettings(s);
@@ -873,6 +890,440 @@
     $('bootGuardPill').className = `pill ${s.config.boot_guard_count >= 2 ? 'pill-danger' : 'pill-emerald'}`;
   }
 
+  /* ---------------- Portable CPU / GPU Presets ---------------- */
+  function loadPresetStore() {
+    let stored = [];
+    try {
+      const parsed = JSON.parse(localStorage.getItem(PS.STORAGE_KEY) || '[]');
+      if (Array.isArray(parsed)) stored = parsed;
+    } catch (_) {
+      toast('Saved preset data was invalid; built-in starters are still available.', 'err');
+    }
+    const seenIds = new Set();
+    state.customPresets = [];
+    stored.slice(0, 50).forEach((raw) => {
+      const result = PS.normalizePreset(raw, { builtIn: false });
+      if (!result.ok) return;
+      result.preset.builtIn = false;
+      if (seenIds.has(result.preset.id)) result.preset.id = PS.makeId();
+      seenIds.add(result.preset.id);
+      state.customPresets.push(result.preset);
+    });
+    try { state.activePresetId = localStorage.getItem(PS.ACTIVE_KEY) || null; } catch (_) { state.activePresetId = null; }
+    if (state.activePresetId && !findPreset(state.activePresetId)) state.activePresetId = null;
+    state.selectedPresetId = state.activePresetId || 'starter-a';
+  }
+
+  function saveCustomPresets() {
+    try {
+      localStorage.setItem(PS.STORAGE_KEY, JSON.stringify(state.customPresets));
+      return true;
+    } catch (_) {
+      toast('WebView storage is unavailable; this preset is kept for the current session only.', 'err');
+      return false;
+    }
+  }
+
+  function allPresets() { return PS.BUILT_IN_PRESETS.concat(state.customPresets); }
+  function findPreset(id) { return allPresets().find((preset) => preset.id === id) || null; }
+
+  function uniqueNameWithSet(base, used) {
+    const clean = String(base || 'My preset').trim().slice(0, PS.MAX_NAME) || 'My preset';
+    if (!used.has(clean.toLowerCase())) return clean;
+    let index = 2;
+    while (true) {
+      const suffix = ` ${index}`;
+      const candidate = clean.slice(0, PS.MAX_NAME - suffix.length) + suffix;
+      if (!used.has(candidate.toLowerCase())) return candidate;
+      index++;
+    }
+  }
+
+  function uniquePresetName(base, ignoreId) {
+    const used = new Set(allPresets()
+      .filter((preset) => preset.id !== ignoreId)
+      .map((preset) => preset.name.toLowerCase()));
+    return uniqueNameWithSet(base, used);
+  }
+
+  function setPresetView(view) {
+    state.presetView = view;
+    $('presetLibraryView').classList.toggle('hidden', view !== 'library');
+    $('presetEditorView').classList.toggle('hidden', view !== 'editor');
+    $('presetTransferView').classList.toggle('hidden', view !== 'transfer');
+    if (view !== 'library') {
+      state.presetConfirmation = null;
+      renderPresetConfirmation();
+    }
+  }
+
+  function signedNumber(value) {
+    const number = Number(value) || 0;
+    const rounded = Math.round(number * 100) / 100;
+    return `${rounded > 0 ? '+' : ''}${rounded}`;
+  }
+
+  function presetModePill(label, modes, tone) {
+    return `<span class="pill pill-${tone}">${esc(label)} ${esc(modes.length ? modes.join(' + ') : 'stock')}</span>`;
+  }
+
+  function renderPresetCard(preset) {
+    const v = preset.values;
+    const cpuModes = [];
+    const gpuModes = [];
+    if (v.cpuLittleMHz > 0 || v.cpuBigMHz > 0) cpuModes.push('OC');
+    if (v.cpuLittleEem < 0 || v.cpuBigEem < 0) cpuModes.push('UV');
+    else if (v.cpuLittleEem > 0 || v.cpuBigEem > 0 || v.cpuLittleMv > 0 || v.cpuBigMv > 0) cpuModes.push('+V');
+    if (v.gpuMHz > 0) gpuModes.push('OC');
+    if (v.gpuOffsetSteps < 0) gpuModes.push('UV');
+    else if (v.gpuOffsetSteps > 0 || v.gpuMv > 0) gpuModes.push('+V');
+    const avatar = preset.id === 'starter-a' ? 'A' : preset.id === 'starter-b' ? 'B' : (preset.name.trim().charAt(0).toUpperCase() || 'P');
+    const selected = state.selectedPresetId === preset.id;
+    const lastApplied = state.activePresetId === preset.id;
+    const littleClock = v.cpuLittleMHz > 0 ? `${v.cpuLittleMHz} MHz` : 'Stock · 2000 MHz';
+    const bigClock = v.cpuBigMHz > 0 ? `${v.cpuBigMHz} MHz` : 'Stock · 2200 MHz';
+    const gpuClock = v.gpuMHz > 0 ? `${v.gpuMHz} MHz` : 'Stock · 1100 MHz';
+    return `<article class="preset-card ${selected ? 'selected' : ''}" data-preset-id="${esc(preset.id)}">
+      <div class="preset-card-header">
+        <span class="preset-avatar" aria-hidden="true">${esc(avatar)}</span>
+        <div class="preset-card-title"><h3>${esc(preset.name)}</h3><p>${esc(preset.description || 'Custom CPU/GPU tuning recipe.')}</p></div>
+      </div>
+      <div class="preset-card-badges">
+        <span class="pill pill-muted">${preset.builtIn ? 'Starter' : 'Custom'}</span>
+        ${presetModePill('CPU', cpuModes, cpuModes.includes('UV') ? 'emerald' : 'crimson')}
+        ${presetModePill('GPU', gpuModes, gpuModes.includes('UV') ? 'emerald' : 'amber')}
+        ${lastApplied ? '<span class="pill pill-emerald">Last applied</span>' : ''}
+      </div>
+      <div class="preset-values">
+        <div class="preset-value"><span>Little CPU</span><strong>${esc(littleClock)}</strong><small>EEM ${esc(signedNumber(v.cpuLittleEem))} · floor ${v.cpuLittleMv > 0 ? esc(v.cpuLittleMv + ' mV') : 'Auto'}</small></div>
+        <div class="preset-value"><span>Big CPU</span><strong>${esc(bigClock)}</strong><small>EEM ${esc(signedNumber(v.cpuBigEem))} · floor ${v.cpuBigMv > 0 ? esc(v.cpuBigMv + ' mV') : 'Auto'}</small></div>
+        <div class="preset-value"><span>GPU top row</span><strong>${esc(gpuClock)}</strong><small>${v.gpuMv > 0 ? esc(v.gpuMv + ' mV') : 'Row default'} voltage</small></div>
+        <div class="preset-value"><span>GPU global offset</span><strong>${esc(signedNumber(v.gpuOffsetSteps))} steps</strong><small>${esc(signedNumber(v.gpuOffsetSteps * 6.25))} mV across all rows</small></div>
+      </div>
+      <p class="preset-card-footnote">0 clock = stock · 0 voltage = automatic · negative steps = undervolt</p>
+      <div class="preset-card-actions">
+        <button class="btn btn-primary preset-apply-btn" data-preset-action="apply" data-preset-id="${esc(preset.id)}" aria-label="Apply ${esc(preset.name)}">Apply</button>
+        <button class="btn btn-ghost" data-preset-action="edit" data-preset-id="${esc(preset.id)}">${preset.builtIn ? 'Duplicate' : 'Edit'}</button>
+        <button class="btn btn-ghost" data-preset-action="export" data-preset-id="${esc(preset.id)}">Export</button>
+        ${preset.builtIn ? '' : `<button class="btn btn-danger" data-preset-action="delete" data-preset-id="${esc(preset.id)}">Delete</button>`}
+      </div>
+    </article>`;
+  }
+
+  function renderPresetLibrary() {
+    if (state.selectedPresetId && !findPreset(state.selectedPresetId)) state.selectedPresetId = 'starter-a';
+    $('builtInPresetGrid').innerHTML = PS.BUILT_IN_PRESETS.map(renderPresetCard).join('');
+    $('customPresetGrid').innerHTML = state.customPresets.map(renderPresetCard).join('');
+    $('customPresetCount').textContent = `${state.customPresets.length} saved`;
+    $('presetCountPill').textContent = `${PS.BUILT_IN_PRESETS.length} starters${state.customPresets.length ? ` · ${state.customPresets.length} saved` : ''}`;
+    $('emptyCustomPresets').classList.toggle('hidden', state.customPresets.length > 0);
+  }
+
+  function updatePresetAvailability(s) {
+    const box = $('presetAvailability');
+    const notes = [];
+    if (!s || !s.cpu_oc || !s.cpu_oc.available) notes.push('helioz_cpu_oc is not detected; CPU clock/row-voltage values cannot be applied.');
+    if (!s || !s.gpu || !s.gpu.available) notes.push('The Helios GPU interface is not detected; GPU values cannot be applied.');
+    if (!s || !s.eem || !s.eem.available) notes.push('cpuhvfs.ko is not detected; presets with nonzero CPU EEM offsets need it for CPU undervolting.');
+    box.textContent = notes.join(' ');
+    box.classList.toggle('hidden', notes.length === 0);
+  }
+
+  function renderPresets(s) {
+    updatePresetAvailability(s);
+    if (state.presetView === 'library') renderPresetLibrary();
+    renderPresetConfirmation();
+  }
+
+  function renderPresetConfirmation() {
+    const bar = $('presetConfirmBar');
+    const confirmation = state.presetConfirmation;
+    const preset = confirmation ? findPreset(confirmation.id) : null;
+    if (!confirmation || !preset || state.presetView !== 'library') {
+      bar.classList.add('hidden');
+      return;
+    }
+    const deleting = confirmation.action === 'delete';
+    $('presetConfirmTitle').textContent = deleting ? `Delete “${preset.name}”?` : `Apply “${preset.name}”?`;
+    $('presetConfirmText').textContent = deleting
+      ? 'This removes the saved recipe from this WebView. It does not change current kernel values.'
+      : 'All 9 CPU/GPU values will be written. Clocks briefly return to stock during the voltage transition. Verify readback and temperatures afterward.';
+    const button = $('btnConfirmPreset');
+    button.textContent = deleting ? 'Confirm delete' : 'Confirm apply';
+    button.className = `btn btn-sm ${deleting ? 'btn-danger' : 'btn-primary'}`;
+    bar.classList.remove('hidden');
+  }
+
+  function requestPresetConfirmation(action, id) {
+    const preset = findPreset(id);
+    if (!preset) return;
+    state.selectedPresetId = id;
+    state.presetConfirmation = { action, id };
+    setPresetView('library');
+    renderPresetLibrary();
+    renderPresetConfirmation();
+    $('presetConfirmBar').scrollIntoView({ block: 'nearest' });
+  }
+
+  function showPresetEditorError(message) {
+    const box = $('presetEditorError');
+    box.textContent = message || '';
+    box.classList.toggle('hidden', !message);
+  }
+
+  function renderPresetFields(values) {
+    PS.FIELDS.forEach((field) => {
+      const range = field.nonzeroMin != null ? `0 or ${field.nonzeroMin}–${field.max}` : `${field.min}–${field.max}`;
+      const html = `<label class="preset-number-field" for="preset-field-${field.key}">
+        <span class="preset-number-head">${esc(field.label)}<span>${esc(range)}</span></span>
+        <span class="preset-number-wrap">
+          <input id="preset-field-${field.key}" data-preset-field="${field.key}" type="number" inputmode="${field.integer ? 'numeric' : 'decimal'}" min="${field.min}" max="${field.max}" step="${field.step}" value="${esc(values[field.key])}">
+          <span>${esc(field.unit)}</span>
+        </span>
+        <small>${esc(field.help)}</small>
+      </label>`;
+      $(field.group === 'cpu' ? 'cpuPresetFields' : 'gpuPresetFields').insertAdjacentHTML('beforeend', html);
+    });
+  }
+
+  function openPresetEditor(id) {
+    const existing = id ? findPreset(id) : null;
+    let values = PS.stockValues();
+    let name = uniquePresetName('My preset');
+    let description = '';
+    let editingId = null;
+    let title = 'Create preset';
+    if (existing) {
+      values = PS.copyValues(existing.values);
+      description = existing.description;
+      if (existing.builtIn) {
+        name = uniquePresetName(`${existing.name} copy`);
+        title = 'Duplicate starter';
+      } else {
+        name = existing.name;
+        editingId = existing.id;
+        title = 'Edit preset';
+      }
+    }
+    state.editingPresetId = editingId;
+    state.selectedPresetId = existing ? existing.id : state.selectedPresetId;
+    $('presetEditorTitle').textContent = title;
+    $('presetNameInput').value = name;
+    $('presetDescriptionInput').value = description;
+    $('btnSavePreset').textContent = editingId ? 'Save changes' : 'Save preset';
+    $('cpuPresetFields').innerHTML = '';
+    $('gpuPresetFields').innerHTML = '';
+    renderPresetFields(values);
+    showPresetEditorError('');
+    setPresetView('editor');
+  }
+
+  function captureCurrentPresetValues() {
+    if (!state.status) return toast('Telemetry is still loading; try again in a moment.', 'err');
+    const values = PS.fromStatus(state.status);
+    $('cpuPresetFields').innerHTML = '';
+    $('gpuPresetFields').innerHTML = '';
+    renderPresetFields(values);
+    const checked = PS.validateValues(values);
+    showPresetEditorError(checked.ok ? '' : `Captured values need review: ${checked.message}`);
+    toast(checked.ok ? 'Current values captured; review before saving.' : 'Current values captured, but one value needs review.', checked.ok ? 'ok' : 'err');
+  }
+
+  function savePresetFromEditor() {
+    const values = {};
+    PS.FIELDS.forEach((field) => {
+      const input = $(`preset-field-${field.key}`);
+      values[field.key] = input ? input.value : '';
+    });
+    const result = PS.normalizePreset({
+      name: $('presetNameInput').value,
+      description: $('presetDescriptionInput').value,
+      values
+    }, { id: state.editingPresetId || PS.makeId(), builtIn: false });
+    if (!result.ok) return showPresetEditorError(result.message);
+    const duplicate = allPresets().some((preset) => preset.id !== state.editingPresetId && preset.name.toLowerCase() === result.preset.name.toLowerCase());
+    if (duplicate) return showPresetEditorError('Another preset already uses this name.');
+    if (!state.editingPresetId && state.customPresets.length >= 50) return showPresetEditorError('The library is full (50 custom presets maximum).');
+    if (state.editingPresetId) {
+      const index = state.customPresets.findIndex((preset) => preset.id === state.editingPresetId);
+      if (index < 0) return showPresetEditorError('This custom preset no longer exists.');
+      state.customPresets[index] = result.preset;
+    } else {
+      state.customPresets.push(result.preset);
+    }
+    saveCustomPresets();
+    state.selectedPresetId = result.preset.id;
+    state.editingPresetId = null;
+    setPresetView('library');
+    renderPresetLibrary();
+    toast(`Preset “${result.preset.name}” saved. It has not been applied.`, 'ok');
+  }
+
+  function openPresetExport(id) {
+    state.presetTransferMode = 'export';
+    if (id && findPreset(id)) state.selectedPresetId = id;
+    setPresetView('transfer');
+    $('presetTransferTitle').textContent = 'Export preset';
+    $('presetTransferDescription').textContent = 'Download a portable recipe or copy its validated JSON. Exporting never applies tuning.';
+    $('presetExportOptions').classList.remove('hidden');
+    $('presetImportOptions').classList.add('hidden');
+    $('btnRunPresetImport').classList.add('hidden');
+    const select = $('presetExportSelect');
+    select.innerHTML = allPresets().map((preset) => `<option value="${esc(preset.id)}">${esc(preset.name)}${preset.builtIn ? ' · Starter' : ' · Custom'}</option>`).join('');
+    select.value = findPreset(state.selectedPresetId) ? state.selectedPresetId : 'starter-a';
+    $('presetJsonBox').readOnly = true;
+    updatePresetExportText();
+  }
+
+  function updatePresetExportText() {
+    if (state.presetTransferMode !== 'export') return;
+    const preset = findPreset($('presetExportSelect').value);
+    if (!preset) return;
+    state.selectedPresetId = preset.id;
+    try {
+      $('presetJsonBox').value = JSON.stringify(PS.exportPayload(preset), null, 2);
+    } catch (error) {
+      $('presetJsonBox').value = '';
+      toast(`Export failed: ${error.message}`, 'err');
+    }
+  }
+
+  function openPresetImport() {
+    state.presetTransferMode = 'import';
+    setPresetView('transfer');
+    $('presetTransferTitle').textContent = 'Import preset';
+    $('presetTransferDescription').textContent = 'Choose a .json file or paste its contents. Imports are saved as custom presets and are never applied automatically.';
+    $('presetExportOptions').classList.add('hidden');
+    $('presetImportOptions').classList.remove('hidden');
+    $('btnRunPresetImport').classList.remove('hidden');
+    $('presetFileInput').value = '';
+    $('presetJsonBox').readOnly = false;
+    $('presetJsonBox').value = '';
+  }
+
+  function downloadPresetJson() {
+    const text = $('presetJsonBox').value;
+    const preset = findPreset($('presetExportSelect').value);
+    if (!text || !preset) return toast('There is no preset JSON to download.', 'err');
+    try {
+      const blob = new Blob([text], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const safeName = preset.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'helios-preset';
+      link.href = url;
+      link.download = `${safeName}.helios.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast('Download requested. If WebView blocks it, use Copy JSON below.', 'ok');
+    } catch (_) {
+      toast('Download is blocked in this WebView; use Copy JSON instead.', 'err');
+    }
+  }
+
+  async function copyPresetJson() {
+    const box = $('presetJsonBox');
+    if (!box.value) return toast('There is no preset JSON to copy.', 'err');
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(box.value);
+      copied = true;
+    } catch (_) {
+      try {
+        box.focus();
+        box.select();
+        copied = document.execCommand('copy');
+      } catch (__) { copied = false; }
+    }
+    toast(copied ? 'Preset JSON copied.' : 'Clipboard blocked; select the JSON and copy it manually.', copied ? 'ok' : 'err');
+  }
+
+  function runPresetImport() {
+    try {
+      const imported = PS.parseImport($('presetJsonBox').value);
+      if (state.customPresets.length + imported.length > 50) throw new Error('The library can hold at most 50 custom presets.');
+      const used = new Set(allPresets().map((preset) => preset.name.toLowerCase()));
+      imported.forEach((preset) => {
+        preset.name = uniqueNameWithSet(preset.name, used);
+        used.add(preset.name.toLowerCase());
+        preset.builtIn = false;
+      });
+      state.customPresets = state.customPresets.concat(imported);
+      saveCustomPresets();
+      state.selectedPresetId = imported[0].id;
+      setPresetView('library');
+      renderPresetLibrary();
+      toast(`${imported.length} preset${imported.length === 1 ? '' : 's'} imported and saved. Nothing was applied.`, 'ok');
+    } catch (error) {
+      toast(`Import failed: ${error.message}`, 'err');
+    }
+  }
+
+  function presetApplyProblem(preset, s) {
+    const v = preset.values;
+    if ((v.cpuLittleEem !== 0 || v.cpuBigEem !== 0) && (!s || !s.eem || !s.eem.available)) {
+      return `${preset.name} uses CPU EEM offsets, but cpuhvfs.ko (/proc/eem) is unavailable.`;
+    }
+    const cpuOc = [v.cpuLittleMHz, v.cpuBigMHz, v.cpuLittleMv, v.cpuBigMv].some((value) => value !== 0);
+    if (cpuOc && (!s || !s.cpu_oc || !s.cpu_oc.available)) return `${preset.name} needs the unavailable helioz_cpu_oc interface.`;
+    const gpuOc = [v.gpuOffsetSteps, v.gpuMHz, v.gpuMv].some((value) => value !== 0);
+    if (gpuOc && (!s || !s.gpu || !s.gpu.available)) return `${preset.name} needs the unavailable Helios GPU interface.`;
+    if (!s) return 'Telemetry is still loading; try again in a moment.';
+    return '';
+  }
+
+  async function executePreset(id) {
+    const preset = findPreset(id);
+    if (!preset || state.cmdInFlight) return;
+    const problem = presetApplyProblem(preset, state.status);
+    if (problem) {
+      state.presetConfirmation = null;
+      renderPresetConfirmation();
+      return toast(problem, 'err');
+    }
+    let args;
+    try { args = PS.toCommandArgs(preset); } catch (error) { return toast(error.message, 'err'); }
+    state.selectedPresetId = id;
+    const result = await execAndRefresh('apply-tuning-preset', ...args);
+    state.presetConfirmation = null;
+    if (result && result.ok) {
+      state.activePresetId = id;
+      try { localStorage.setItem(PS.ACTIVE_KEY, id); } catch (_) {}
+    }
+    setPresetView('library');
+    renderPresetLibrary();
+    renderPresetConfirmation();
+  }
+
+  function confirmPresetAction() {
+    const confirmation = state.presetConfirmation;
+    if (!confirmation) return;
+    if (confirmation.action === 'apply') return executePreset(confirmation.id);
+    if (confirmation.action === 'delete') {
+      const preset = findPreset(confirmation.id);
+      if (!preset || preset.builtIn) return;
+      state.customPresets = state.customPresets.filter((item) => item.id !== preset.id);
+      if (state.activePresetId === preset.id) {
+        state.activePresetId = null;
+        try { localStorage.removeItem(PS.ACTIVE_KEY); } catch (_) {}
+      }
+      if (state.selectedPresetId === preset.id) state.selectedPresetId = 'starter-a';
+      state.presetConfirmation = null;
+      saveCustomPresets();
+      renderPresetLibrary();
+      renderPresetConfirmation();
+      toast(`Preset “${preset.name}” deleted. Kernel values were not changed.`, 'ok');
+    }
+  }
+
+  function handlePresetAction(action, id) {
+    state.selectedPresetId = id;
+    if (action === 'apply' || action === 'delete') requestPresetConfirmation(action, id);
+    else if (action === 'edit') openPresetEditor(id);
+    else if (action === 'export') openPresetExport(id);
+  }
+
   /* ---------------- Event Binding ---------------- */
   function bindEvents() {
     document.querySelectorAll('.nav-item').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
@@ -892,6 +1343,48 @@
     // Hero preset buttons & quick RAM drop
     document.querySelectorAll('.hero-mode-btn').forEach((b) => b.addEventListener('click', () => applyHeroPreset(b.dataset.preset)));
     $('btnQuickDropCaches').addEventListener('click', () => execAndRefresh('drop-caches'));
+
+    // Portable tuning preset library, editor & JSON transfer
+    $('btnCreatePreset').addEventListener('click', () => openPresetEditor());
+    $('btnEmptyCreatePreset').addEventListener('click', () => openPresetEditor());
+    $('btnImportPreset').addEventListener('click', openPresetImport);
+    $('btnExportPreset').addEventListener('click', () => openPresetExport(state.selectedPresetId));
+    ['builtInPresetGrid', 'customPresetGrid'].forEach((id) => {
+      $(id).addEventListener('click', (event) => {
+        const action = event.target.closest('[data-preset-action]');
+        if (action) return handlePresetAction(action.dataset.presetAction, action.dataset.presetId);
+        const card = event.target.closest('.preset-card');
+        if (card) {
+          state.selectedPresetId = card.dataset.presetId;
+          document.querySelectorAll('.preset-card').forEach((item) => item.classList.toggle('selected', item === card));
+        }
+      });
+    });
+    $('btnConfirmPreset').addEventListener('click', confirmPresetAction);
+    $('btnCancelPreset').addEventListener('click', () => { state.presetConfirmation = null; renderPresetConfirmation(); });
+    $('btnClosePresetEditor').addEventListener('click', () => { setPresetView('library'); renderPresetLibrary(); });
+    $('btnCancelPresetEditor').addEventListener('click', () => { setPresetView('library'); renderPresetLibrary(); });
+    $('btnCaptureCurrent').addEventListener('click', captureCurrentPresetValues);
+    $('btnSavePreset').addEventListener('click', savePresetFromEditor);
+    $('presetEditorView').addEventListener('input', () => showPresetEditorError(''));
+    $('btnClosePresetTransfer').addEventListener('click', () => { setPresetView('library'); renderPresetLibrary(); });
+    $('btnPresetTransferBack').addEventListener('click', () => { setPresetView('library'); renderPresetLibrary(); });
+    $('presetExportSelect').addEventListener('change', updatePresetExportText);
+    $('btnDownloadPreset').addEventListener('click', downloadPresetJson);
+    $('btnCopyPreset').addEventListener('click', copyPresetJson);
+    $('btnRunPresetImport').addEventListener('click', runPresetImport);
+    $('presetFileInput').addEventListener('change', (event) => {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      if (file.size > 262144) return toast('Preset file is too large (256 KB maximum).', 'err');
+      const reader = new FileReader();
+      reader.onload = () => {
+        $('presetJsonBox').value = typeof reader.result === 'string' ? reader.result : '';
+        toast('File loaded. Review the JSON, then tap Import & save.', 'ok');
+      };
+      reader.onerror = () => toast('Could not read that preset file.', 'err');
+      reader.readAsText(file);
+    });
 
     // CPU OC & voltage
     $('cpuCheckToggle').addEventListener('change', (e) => execAndRefresh('set-cpu-oc', 'check', e.target.checked ? 'Y' : 'N'));
@@ -1017,6 +1510,7 @@
     ));
 
     // Visual Studio controls
+    $('fxLiveBlurToggle').addEventListener('change', (e) => { state.visual.liveBlur = e.target.checked; saveVisual(); });
     $('fxBgBlurSlider').addEventListener('input', (e) => { state.visual.bgBlur = Number(e.target.value); saveVisual(); });
     $('fxCardBlurSlider').addEventListener('input', (e) => { state.visual.cardBlur = Number(e.target.value); saveVisual(); });
     $('fxDimSlider').addEventListener('input', (e) => { state.visual.dim = Number(e.target.value); saveVisual(); });
@@ -1101,6 +1595,7 @@
     if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
   } catch (_) {}
   loadVisual();
+  loadPresetStore();
   bindEvents();
   initInteractions();
   initHeroFX();
