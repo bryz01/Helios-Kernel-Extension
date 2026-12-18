@@ -47,6 +47,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="9" cy="12" r="2.5"/><path d="M15 10h4M15 14h4"/></svg>
           <span>GPU</span>
         </button>
+        <button class="nav-item" data-tab="presets" aria-label="CPU and GPU Tuning Presets">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3 9 5-9 5-9-5 9-5z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></svg>
+          <span>Presets</span>
+        </button>
         <button class="nav-item" data-tab="thermal" aria-label="Thermal Control">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg>
           <span>Therm</span>
@@ -548,6 +552,149 @@
           </div>
         </section>
 
+        <!-- ================= TUNING PRESETS TAB ================= -->
+        <section id="tab-presets" class="tab-panel">
+          <div class="card preset-overview-card">
+            <div class="card-head">
+              <div>
+                <span class="preset-eyebrow">LIVE TUNING LIBRARY</span>
+                <h2>CPU &amp; GPU Presets</h2>
+                <p class="muted small">Save complete tuning recipes, switch between them, and carry them between devices as validated JSON.</p>
+              </div>
+              <span id="presetCountPill" class="pill pill-cyan">2 starters</span>
+            </div>
+            <div class="preset-toolbar" role="group" aria-label="Preset actions">
+              <button id="btnCreatePreset" class="btn btn-primary">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                Create
+              </button>
+              <button id="btnImportPreset" class="btn btn-ghost">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 15v5h16v-5"/></svg>
+                Import
+              </button>
+              <button id="btnExportPreset" class="btn btn-ghost">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 15V3m0 0 4 4m-4-4L8 7M4 15v5h16v-5"/></svg>
+                Export
+              </button>
+            </div>
+            <div class="preset-safety-note">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3 2.8 20h18.4L12 3z"/><path d="M12 9v5M12 17.5v.1"/></svg>
+              <span><strong>Test before you trust.</strong> Starter values are examples, not guaranteed-stable settings. Apply clocks in small steps, monitor temperature, and stress-test. Guided apply briefly returns CPU/GPU clocks to stock while voltages change.</span>
+            </div>
+          </div>
+
+          <div id="presetAvailability" class="inline-warn hidden" role="status"></div>
+
+          <div id="presetConfirmBar" class="preset-confirm hidden" role="alert">
+            <div>
+              <strong id="presetConfirmTitle">Apply this preset?</strong>
+              <p id="presetConfirmText" class="muted small"></p>
+            </div>
+            <div class="inline-actions">
+              <button id="btnConfirmPreset" class="btn btn-sm btn-primary">Confirm apply</button>
+              <button id="btnCancelPreset" class="btn btn-sm btn-ghost">Cancel</button>
+            </div>
+          </div>
+
+          <div id="presetLibraryView">
+            <div class="preset-section-heading">
+              <div><h2>Starter examples</h2><p>Duplicate either recipe to make it your own.</p></div>
+              <span class="pill pill-muted">Built in</span>
+            </div>
+            <div id="builtInPresetGrid" class="preset-grid"></div>
+
+            <div class="preset-section-heading">
+              <div><h2>My presets</h2><p>Saved privately in this WebView.</p></div>
+              <span id="customPresetCount" class="pill pill-muted">0 saved</span>
+            </div>
+            <div id="customPresetGrid" class="preset-grid"></div>
+            <div id="emptyCustomPresets" class="empty-presets">
+              <div class="empty-preset-icon" aria-hidden="true">+</div>
+              <strong>No custom presets yet</strong>
+              <p>Create a stock recipe or capture your current CPU/GPU tuning.</p>
+              <button id="btnEmptyCreatePreset" class="btn btn-sm btn-ghost">Create your first preset</button>
+            </div>
+          </div>
+
+          <div id="presetEditorView" class="hidden">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <span class="preset-eyebrow">PRESET EDITOR</span>
+                  <h2 id="presetEditorTitle">Create preset</h2>
+                  <p class="muted small">Every field is included when applying, so the result is repeatable.</p>
+                </div>
+                <button id="btnClosePresetEditor" class="btn btn-sm btn-ghost">Close</button>
+              </div>
+
+              <div class="preset-meta-grid">
+                <label class="preset-field-label">Preset name
+                  <input id="presetNameInput" class="text-input" type="text" maxlength="48" placeholder="e.g. Daily balanced" autocomplete="off">
+                </label>
+                <label class="preset-field-label">Description
+                  <input id="presetDescriptionInput" class="text-input" type="text" maxlength="180" placeholder="What is this tuning for?" autocomplete="off">
+                </label>
+              </div>
+              <div class="preset-capture-row">
+                <button id="btnCaptureCurrent" class="btn btn-sm btn-ghost">Capture current values</button>
+                <span class="muted tiny">Uses the latest telemetry; review before saving.</span>
+              </div>
+
+              <div class="grid-2 preset-editor-groups">
+                <div class="preset-editor-group preset-editor-cpu">
+                  <div class="preset-group-head"><h3>CPU</h3><span class="pill pill-crimson">Clocks · voltage · EEM</span></div>
+                  <div id="cpuPresetFields" class="preset-field-list"></div>
+                </div>
+                <div class="preset-editor-group preset-editor-gpu">
+                  <div class="preset-group-head"><h3>GPU</h3><span class="pill pill-amber">Clock · voltage</span></div>
+                  <div id="gpuPresetFields" class="preset-field-list"></div>
+                </div>
+              </div>
+              <div id="presetEditorError" class="inline-danger hidden" role="alert"></div>
+              <div class="stepper-row preset-editor-footer">
+                <button id="btnSavePreset" class="btn btn-primary">Save preset</button>
+                <button id="btnCancelPresetEditor" class="btn btn-ghost">Cancel</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="presetTransferView" class="hidden">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <span class="preset-eyebrow">PORTABLE JSON</span>
+                  <h2 id="presetTransferTitle">Export preset</h2>
+                  <p id="presetTransferDescription" class="muted small"></p>
+                </div>
+                <button id="btnClosePresetTransfer" class="btn btn-sm btn-ghost">Close</button>
+              </div>
+
+              <div id="presetExportOptions" class="preset-transfer-options">
+                <label class="preset-field-label">Preset to export
+                  <select id="presetExportSelect" class="select-input"></select>
+                </label>
+                <div class="stepper-row">
+                  <button id="btnDownloadPreset" class="btn btn-sm btn-primary">Download .json</button>
+                  <button id="btnCopyPreset" class="btn btn-sm btn-ghost">Copy JSON</button>
+                </div>
+              </div>
+
+              <div id="presetImportOptions" class="preset-transfer-options hidden">
+                <label class="preset-field-label" for="presetFileInput">Choose a preset .json file</label>
+                <input id="presetFileInput" class="preset-file-input" type="file" accept=".json,application/json">
+              </div>
+
+              <label class="preset-field-label" for="presetJsonBox">Preset JSON</label>
+              <textarea id="presetJsonBox" class="code-box textarea-box preset-json-box" rows="12" spellcheck="false" placeholder="Exported JSON appears here, or paste a Helios preset here to import…"></textarea>
+              <div class="stepper-row mt-sm">
+                <button id="btnRunPresetImport" class="btn btn-primary hidden">Import &amp; save</button>
+                <button id="btnPresetTransferBack" class="btn btn-ghost">Back to library</button>
+              </div>
+              <p class="muted tiny mt-sm">If Android WebView blocks a download or file picker, use Copy JSON or paste the file contents here. Imports are validated before they are saved; nothing is applied automatically.</p>
+            </div>
+          </div>
+        </section>
+
         <!-- ================= THERMAL TAB ================= -->
         <section id="tab-thermal" class="tab-panel">
           <div class="grid-2">
@@ -843,6 +990,10 @@
               </div>
               <div>
                 <div class="control-group row-between">
+                  <div><strong>Live Blur Effect</strong><p class="muted tiny">Master switch for real-time artwork, card, top bar, and navigation blur.</p></div>
+                  <label class="switch"><input type="checkbox" id="fxLiveBlurToggle" checked><span class="slider-switch"></span></label>
+                </div>
+                <div class="control-group row-between">
                   <div><strong>Rain &amp; Ember Particle Canvas</strong><p class="muted tiny">Animated atmosphere layered over the main hero artwork.</p></div>
                   <label class="switch"><input type="checkbox" id="fxParticlesToggle" checked><span class="slider-switch"></span></label>
                 </div>
@@ -947,6 +1098,7 @@
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
   <script src="parsers.js"></script>
+  <script src="presets.js"></script>
   <script src="bridge.js"></script>
   <script src="app.js"></script>
 </body>

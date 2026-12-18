@@ -1905,6 +1905,214 @@ cmd_apply_preset() {
     esac
 }
 
+# --- Validated all-or-nothing-preflight CPU/GPU tuning presets ---
+# The WebUI sends all nine key=value pairs. Missing optional nodes are allowed only
+# when their target is zero; a required nonzero target fails before any write.
+tuning_node_for_key() {
+    case "$1" in
+        cpu_little_khz)  _TUNE_NODE="$CPU_OC_DIR/little_khz" ;;
+        cpu_big_khz)     _TUNE_NODE="$CPU_OC_DIR/big_khz" ;;
+        cpu_little_uv)   _TUNE_NODE="$CPU_OC_DIR/little_uv" ;;
+        cpu_big_uv)      _TUNE_NODE="$CPU_OC_DIR/big_uv" ;;
+        eem_offset_0|eem_offset_1) _TUNE_NODE="$EEM_DIR/eem_offset" ;;
+        gpu_volt_steps)  _TUNE_NODE="$GPU_DIR/volt_offset_steps" ;;
+        gpu_oc_khz)      _TUNE_NODE="$GPU_DIR/oc_khz" ;;
+        gpu_oc_uv)       _TUNE_NODE="$GPU_DIR/oc_uv" ;;
+        *)               _TUNE_NODE="" ;;
+    esac
+    [ -n "$_TUNE_NODE" ]
+}
+
+validate_tuning_value() {
+    _TVV_KEY="$1"
+    _TVV_VAL="$2"
+    case "$_TVV_KEY" in
+        cpu_little_khz)
+            _TUNE_EXPECT="0 or 2000000..3500000 kHz"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 3500000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 2000000 ] || return 1
+            ;;
+        cpu_big_khz)
+            _TUNE_EXPECT="0 or 2200000..3500000 kHz"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 3500000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 2200000 ] || return 1
+            ;;
+        cpu_little_uv)
+            _TUNE_EXPECT="0 or 812500..1200000 uV"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 1200000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 812500 ] || return 1
+            ;;
+        cpu_big_uv)
+            _TUNE_EXPECT="0 or 762500..1200000 uV"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 1200000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 762500 ] || return 1
+            ;;
+        eem_offset_0|eem_offset_1)
+            _TUNE_EXPECT="-30..70 EEM steps"
+            is_int "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -ge -30 ] && [ "$_TVV_VAL" -le 70 ] || return 1
+            ;;
+        gpu_volt_steps)
+            _TUNE_EXPECT="-20..32 GPU voltage steps"
+            is_int "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -ge -20 ] && [ "$_TVV_VAL" -le 32 ] || return 1
+            ;;
+        gpu_oc_khz)
+            _TUNE_EXPECT="0 or 1100000..2000000 kHz"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 2000000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 1100000 ] || return 1
+            ;;
+        gpu_oc_uv)
+            _TUNE_EXPECT="0 or 550000..1100000 uV (row minimum may be higher)"
+            is_uint "$_TVV_VAL" || return 1
+            [ "$_TVV_VAL" -le 1100000 ] || return 1
+            [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 550000 ] || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+apply_tuning_pair() {
+    _AP_KEY="$1"
+    _AP_VAL="$2"
+    shift 2
+    tuning_node_for_key "$_AP_KEY" || return 1
+    # Zero means stock/automatic. Do not require an optional interface just to
+    # write zero to a node that does not exist on this firmware.
+    if [ ! -e "$_TUNE_NODE" ] && [ "$_AP_VAL" = "0" ]; then return 0; fi
+    _AP_OUT="$("$@" 2>/dev/null)"
+    _AP_RC=$?
+    if [ "$_AP_RC" -ne 0 ]; then
+        _PRESET_FAIL_KEY="$_AP_KEY"
+        _PRESET_FAIL_VAL="$_AP_VAL"
+        _PRESET_FAIL_RC="$_AP_RC"
+        _PRESET_FAIL_MSG="$_AP_OUT"
+        return 1
+    fi
+    return 0
+}
+
+apply_tuning_stage() {
+    _ATS_STAGE="$1"
+    shift
+    for _ATS_KV in "$@"; do
+        _ATS_KEY="${_ATS_KV%%=*}"
+        _ATS_VAL="${_ATS_KV#*=}"
+        case "$_ATS_STAGE:$_ATS_KEY" in
+            reset:cpu_little_khz)
+                apply_tuning_pair "$_ATS_KEY" 0 cmd_set_cpu_oc little_khz 0 || return 1
+                ;;
+            reset:cpu_big_khz)
+                apply_tuning_pair "$_ATS_KEY" 0 cmd_set_cpu_oc big_khz 0 || return 1
+                ;;
+            reset:gpu_oc_khz)
+                apply_tuning_pair "$_ATS_KEY" 0 cmd_set_gpu oc_khz 0 || return 1
+                ;;
+            voltage:cpu_little_uv)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_cpu_oc little_uv "$_ATS_VAL" || return 1
+                ;;
+            voltage:cpu_big_uv)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_cpu_oc big_uv "$_ATS_VAL" || return 1
+                ;;
+            voltage:eem_offset_0)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_eem offset 0 "$_ATS_VAL" || return 1
+                ;;
+            voltage:eem_offset_1)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_eem offset 1 "$_ATS_VAL" || return 1
+                ;;
+            voltage:gpu_volt_steps)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_gpu volt_offset_steps "$_ATS_VAL" || return 1
+                ;;
+            voltage:gpu_oc_uv)
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_gpu oc_uv "$_ATS_VAL" || return 1
+                ;;
+            clock:cpu_little_khz)
+                [ "$_ATS_VAL" = "0" ] && continue
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_cpu_oc little_khz "$_ATS_VAL" || return 1
+                ;;
+            clock:cpu_big_khz)
+                [ "$_ATS_VAL" = "0" ] && continue
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_cpu_oc big_khz "$_ATS_VAL" || return 1
+                ;;
+            clock:gpu_oc_khz)
+                [ "$_ATS_VAL" = "0" ] && continue
+                apply_tuning_pair "$_ATS_KEY" "$_ATS_VAL" cmd_set_gpu oc_khz "$_ATS_VAL" || return 1
+                ;;
+        esac
+    done
+    return 0
+}
+
+cmd_preset_apply_failed() {
+    _PF_KEY="$_PRESET_FAIL_KEY"
+    _PF_VAL="$_PRESET_FAIL_VAL"
+    _PF_RC="$_PRESET_FAIL_RC"
+    _PF_DETAIL="$(printf '%s' "$_PRESET_FAIL_MSG" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')"
+    [ -n "$_PF_DETAIL" ] || _PF_DETAIL="Kernel write failed."
+    # A rejected voltage/clock must not leave a partial OC behind. Voltage and
+    # EEM readback still needs verification because those writes are not rolled back.
+    cmd_set_cpu_oc little_khz 0 >/dev/null 2>&1 || true
+    cmd_set_cpu_oc big_khz 0 >/dev/null 2>&1 || true
+    cmd_set_gpu oc_khz 0 >/dev/null 2>&1 || true
+    write_json_result false "preset.$_PF_KEY" "$_PF_VAL" "stock_clocks" "$_PF_RC" "Preset stopped at $_PF_KEY: $_PF_DETAIL CPU/GPU clocks were returned to stock; verify voltage/EEM readback."
+    return 1
+}
+
+cmd_apply_tuning_preset() {
+    if [ "$#" -ne 9 ]; then
+        write_json_result false "preset" "cpu_gpu" "" 22 "Expected all 9 CPU/GPU tuning key=value pairs."
+        return 1
+    fi
+    _TUNE_SEEN=" "
+    for _kv in "$@"; do
+        case "$_kv" in
+            *=*) _k="${_kv%%=*}"; _v="${_kv#*=}" ;;
+            *) write_json_result false "preset" "$_kv" "" 22 "Expected key=value tuning pairs."; return 1 ;;
+        esac
+        case "$_TUNE_SEEN" in
+            *" $_k "*) write_json_result false "preset.$_k" "$_v" "" 22 "Duplicate tuning key: $_k"; return 1 ;;
+        esac
+        if ! tuning_node_for_key "$_k"; then
+            write_json_result false "preset.$_k" "$_v" "" 22 "Unknown tuning key: $_k"
+            return 1
+        fi
+        if ! validate_tuning_value "$_k" "$_v"; then
+            write_json_result false "preset.$_k" "$_v" "" 22 "Invalid $_k value. Expected ${_TUNE_EXPECT:-a supported tuning key}."
+            return 1
+        fi
+        if [ ! -e "$_TUNE_NODE" ]; then
+            if [ "$_v" != "0" ]; then
+                write_json_result false "preset.$_k" "$_v" "" 127 "Required node is missing: $_TUNE_NODE"
+                return 1
+            fi
+        elif [ ! -w "$_TUNE_NODE" ]; then
+            write_json_result false "preset.$_k" "$_v" "" 13 "Node is not writable: $_TUNE_NODE"
+            return 1
+        fi
+        _TUNE_SEEN="${_TUNE_SEEN}$_k "
+    done
+    for _TUNE_REQ in cpu_little_khz cpu_big_khz cpu_little_uv cpu_big_uv eem_offset_0 eem_offset_1 gpu_volt_steps gpu_oc_khz gpu_oc_uv; do
+        case "$_TUNE_SEEN" in
+            *" $_TUNE_REQ "*) ;;
+            *) write_json_result false "preset.$_TUNE_REQ" "" "" 22 "Missing required tuning key: $_TUNE_REQ"; return 1 ;;
+        esac
+    done
+
+    _PRESET_FAIL_KEY=""
+    _PRESET_FAIL_MSG=""
+    # Safe transition: stock clocks -> voltage/EEM targets -> requested clocks.
+    apply_tuning_stage reset "$@" || { cmd_preset_apply_failed; return 1; }
+    apply_tuning_stage voltage "$@" || { cmd_preset_apply_failed; return 1; }
+    apply_tuning_stage clock "$@" || { cmd_preset_apply_failed; return 1; }
+    write_json_result true "preset" "cpu_gpu" "9_values" 0 "Applied all 9 tuning values. Clocks transitioned through stock; verify OC/EEM readback and temperatures."
+}
+
 cmd_set_vm_all() {
     _vm_all_ok=1
     if [ $# -lt 5 ]; then
@@ -2017,6 +2225,7 @@ dispatch_cmd() {
         summary)            cmd_summary ;;
         bench)              cmd_bench "$@" ;;
         apply-preset)       cmd_apply_preset "$@" ;;
+        apply-tuning-preset) cmd_apply_tuning_preset "$@" ;;
         set-cpu-oc)         cmd_set_cpu_oc "$@" ;;
         set-eem)            cmd_set_eem "$@" ;;
         set-gpu)            cmd_set_gpu "$@" ;;

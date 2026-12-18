@@ -557,6 +557,56 @@
         sim.ttjFloorMc = 0; sim.gpuCeilMc = 0; sim.cpuCeilMc = 0;
         sim.maintainEnabled = false; sim.ocBoot = false;
         return { ok: true, message: 'All CPU/GPU/EEM/thermal nodes reset to stock (0).' };
+      case 'apply-tuning-preset': {
+        const required = ['cpu_little_khz', 'cpu_big_khz', 'cpu_little_uv', 'cpu_big_uv', 'eem_offset_0', 'eem_offset_1', 'gpu_volt_steps', 'gpu_oc_khz', 'gpu_oc_uv'];
+        if (args.length !== 9) return { ok: false, code: 22, message: 'Expected all 9 CPU/GPU tuning key=value pairs.' };
+        const values = {};
+        for (const pair of args) {
+          const text = String(pair);
+          const split = text.indexOf('=');
+          if (split <= 0) return { ok: false, code: 22, message: `Invalid tuning pair: ${text}` };
+          const key = text.slice(0, split);
+          const raw = text.slice(split + 1);
+          if (!required.includes(key)) return { ok: false, code: 22, message: `Unknown tuning key: ${key}` };
+          if (Object.prototype.hasOwnProperty.call(values, key)) return { ok: false, code: 22, message: `Duplicate tuning key: ${key}` };
+          if (!/^-?\d+$/.test(raw)) return { ok: false, code: 22, message: `Invalid integer for ${key}.` };
+          const value = Number(raw);
+          if (!Number.isSafeInteger(value)) return { ok: false, code: 22, message: `Value is too large for ${key}.` };
+          let valid = false;
+          switch (key) {
+            case 'cpu_little_khz': valid = value === 0 || (value >= 2000000 && value <= 3500000); break;
+            case 'cpu_big_khz': valid = value === 0 || (value >= 2200000 && value <= 3500000); break;
+            case 'cpu_little_uv': valid = value === 0 || (value >= 812500 && value <= 1200000); break;
+            case 'cpu_big_uv': valid = value === 0 || (value >= 762500 && value <= 1200000); break;
+            case 'eem_offset_0':
+            case 'eem_offset_1': valid = value >= -30 && value <= 70; break;
+            case 'gpu_volt_steps': valid = value >= -20 && value <= 32; break;
+            case 'gpu_oc_khz': valid = value === 0 || (value >= 1100000 && value <= 2000000); break;
+            case 'gpu_oc_uv': valid = value === 0 || (value >= 550000 && value <= 1100000); break;
+          }
+          if (!valid) return { ok: false, code: 22, message: `Value out of range for ${key}: ${value}` };
+          values[key] = value;
+        }
+        for (const key of required) {
+          if (!Object.prototype.hasOwnProperty.call(values, key)) return { ok: false, code: 22, message: `Missing required tuning key: ${key}` };
+        }
+        if ((values.eem_offset_0 !== 0 || values.eem_offset_1 !== 0) && !sim.eemLoaded) {
+          return { ok: false, code: 127, message: 'This preset uses CPU EEM offsets, but cpuhvfs.ko is not loaded.' };
+        }
+        // Match the root writer's stock-clock transition, then commit the full recipe.
+        sim.littleKhz = 0; sim.bigKhz = 0; sim.gpuOcKhz = 0;
+        sim.littleKhz = values.cpu_little_khz;
+        sim.bigKhz = values.cpu_big_khz;
+        sim.littleUv = values.cpu_little_uv;
+        sim.bigUv = values.cpu_big_uv;
+        sim.eemOffset[0] = values.eem_offset_0;
+        sim.eemOffset[1] = values.eem_offset_1;
+        sim.gpuSteps = values.gpu_volt_steps;
+        sim.gpuOcKhz = values.gpu_oc_khz;
+        sim.gpuOcUv = values.gpu_oc_uv;
+        sim.cpuLog.push('0 s ago: applied 9-value tuning preset (preview)');
+        return { ok: true, target: 'preset.cpu_gpu', applied: '9_values', code: 0, message: 'Applied all 9 tuning values (preview). Clocks transitioned through stock; verify readback and temperatures.' };
+      }
       case 'apply-preset':
         if (a0 === 'stock') {
           sim.littleKhz = 0; sim.bigKhz = 0; sim.littleUv = 0; sim.bigUv = 0;
