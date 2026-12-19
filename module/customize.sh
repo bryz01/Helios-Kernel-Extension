@@ -1,10 +1,10 @@
 #!/system/bin/sh
-# Helios Kernel Extension — Magisk / KernelSU / APatch installer
+# Helios Kernel Extension — KernelSU / BakaSU / Magisk / APatch installer
 
 SKIPUNZIP=0
 
 ui_print "***********************************************"
-ui_print "       Helios Kernel Extension  v1.0.0         "
+ui_print "       Helios Kernel Extension  v1.3.0         "
 ui_print "  SM-A075F / MT6789 (HeliosKernel WebUI Tuner) "
 ui_print "***********************************************"
 
@@ -43,6 +43,15 @@ else
     ui_print "- Preserved existing config in $CONFIG_DIR/config.conf"
 fi
 
+# Installation and update are explicit safety boundaries. Keep all saved tuning
+# values, but require a fresh opt-in before anything is applied automatically.
+if /system/bin/sh "$MODPATH/bin/heliosctl" disarm-boot >/dev/null 2>&1; then
+    ui_print "- Automatic boot apply disarmed; saved tuning values preserved."
+else
+    ui_print "! ERROR: could not disarm automatic boot apply; installation aborted."
+    exit 1
+fi
+
 # Live capability probe
 ui_print "- Probing HeliosKernel interfaces:"
 [ -d /sys/module/helioz_cpu_oc/parameters ] \
@@ -65,6 +74,6 @@ ui_print "- Probing HeliosKernel interfaces:"
     || ui_print "  [--] TCP sysctl unreadable"
 
 ui_print "-----------------------------------------------"
-ui_print "- Apply-on-boot is OFF by default for safety."
-ui_print "- Open WebUI in KernelSU/BakaSU/KsuWebUI to tune."
+ui_print "- Automatic boot apply is OFF until you explicitly re-enable it."
+ui_print "- Open WebUI in KernelSU/BakaSU/KsuWebUI to review values and tune."
 ui_print "***********************************************"

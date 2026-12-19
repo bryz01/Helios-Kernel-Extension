@@ -46,8 +46,11 @@ A **KernelSU / BakaSU / Magisk / APatch module with an offline-first WebUI** bui
 * **Interactive Preview Mode** when opened in a desktop browser without `window.ksu` (with toggles to preview missing `cpuhvfs.ko` / loaded `cpufreq_limit.ko`).
 * **EEM Tab**: reads `eem_cur_volt` *before* `eem_offset` / `eem_setclamp` so MCUPM `hw_offset` / `hw_clamp` are always fresh, cross-references actual `helioz_cpu_oc` `table kHz/uV`, flags values above MediaTek's `+30` step cap, and includes an interactive **P ∝ V² dynamic power calculator**.
 * **Safety First**:
-  * **Apply-on-Boot is OFF by default**, split between *Safe* (TCP/QDisc/VM/Thermal) and *Risky* (CPU/GPU OC, Voltage, EEM).
-  * **Bootloop Guard** tracks incomplete boots (`< 90s` post-boot) and automatically skips OC/voltage/EEM after 2 failed boots.
+  * **Apply-on-Boot is OFF by default**, split between *Safe* (TCP/QDisc/VM/Thermal) and *Risky* (CPU/GPU OC, Voltage, EEM). Installation and updates explicitly disarm both groups while preserving saved tuning values.
+  * **Confirmed boot completion is mandatory**: neither group is applied unless `sys.boot_completed=1`; a service wait timeout skips application instead of falling through.
+  * **Bootloop Guard fails closed**: after two incomplete boots, the next incomplete-boot attempt skips OC/voltage/EEM, writes a persistent notice, and turns risky apply-on-boot OFF. The 90-second callback cannot clear a latched notice or re-arm the saved OC.
+  * **Explicit recovery never silently re-arms OC**: **Reset Guard & Disarm OC** clears the latch but leaves risky apply-on-boot OFF; **Disarm All Boot Apply** also disables safe boot apply and the thermal daemon. Saved values remain available for review and manual re-enabling.
+  * **Writer failures are not ignored**: boot application stops at the failed OC/EEM stage, returns CPU/GPU clocks toward stock without erasing saved values, latches the guard, and reports that voltage/EEM readback still needs verification. Config persistence failures are returned to the caller as errors.
   * **Thermal Maintain Safety Cutoff** temporarily drops thermal floor & ceilings to `0` (stock) if `soc_max` reaches the configured cutoff, with 2 °C hysteresis before restoring.
   * Clear human-readable decoding for kernel write errors (`-ERANGE`, `-EBUSY`, `-EREMOTEIO`, `-EAGAIN`, `-EOPNOTSUPP`, `-EINVAL`).
 
@@ -67,7 +70,7 @@ The starter recipes are conservative **examples, not guaranteed-stable values** 
 # Run unit & mock sysfs/procfs integration tests
 sh tests/test_heliosctl.sh
 
-# Build flashable module zip -> dist/Helios-Kernel-Extension-v1.2.0.zip
+# Build flashable module zip -> dist/Helios-Kernel-Extension-v1.3.0.zip
 sh build.sh
 
 # Live preview the WebUI in a desktop browser (Preview Mode)
@@ -78,7 +81,7 @@ node preview-server.mjs
 
 ## Installation
 
-1. Flash `dist/Helios-Kernel-Extension-v1.2.0.zip` in **KernelSU / BakaSU**, **APatch**, or **Magisk**.
+1. Flash `dist/Helios-Kernel-Extension-v1.3.0.zip` in **KernelSU / BakaSU**, **APatch**, or **Magisk**.
 2. Reboot.
 3. Open **WebUI** from the module card in KernelSU / BakaSU (or **KsuWebUIStandalone / MMRL** on Magisk).
 4. Tap **Action** in the manager at any time to print a live CLI summary.
@@ -95,10 +98,12 @@ sh "$CTL" set-gpu volt_offset_steps -6
 sh "$CTL" set-thermal ttj_floor_mc 85000
 sh "$CTL" set-net tcp_congestion bbr
 sh "$CTL" restore-vm
+sh "$CTL" reset-boot-guard   # clear latch; risky apply-on-boot stays OFF
+sh "$CTL" disarm-boot        # disable all automatic boot apply + thermal daemon
 sh "$CTL" reset-stock
 ```
 
-Persistent config lives in `/data/adb/helios_ext/config.conf` and survives module updates. Uninstalling the module stops the daemon and removes `/data/adb/helios_ext`.
+Persistent config lives in `/data/adb/helios_ext/config.conf` and saved tuning values survive module updates. As a safety boundary, every install/update runs `disarm-boot`: automatic safe/risky boot apply and the thermal daemon are turned OFF and must be explicitly re-enabled after reviewing the saved values. A guard reset likewise never re-enables risky boot apply by itself. Uninstalling the module stops the daemon and removes `/data/adb/helios_ext`.
 
 ---
 
