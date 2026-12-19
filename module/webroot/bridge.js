@@ -98,6 +98,7 @@
     safeBoot: false,
     ocBoot: false,
     bootGuard: 0,
+    bootNotice: '',
     daemonLog: ['[12:00:01] Thermal maintain daemon initialized (preview)'],
     cpuLog: ['18 s ago: initialized preview telemetry (HeliosKernel 5.10.233)']
   };
@@ -386,7 +387,7 @@
         apply_safe_on_boot: sim.safeBoot,
         apply_oc_on_boot: sim.ocBoot,
         boot_guard_count: sim.bootGuard,
-        boot_notice: sim.bootGuard >= 2 ? 'Boot guard triggered (2 incomplete boots). Skipped OC/voltage/EEM.' : '',
+        boot_notice: sim.bootNotice,
         saved: {
           apply_safe_on_boot: sim.safeBoot ? '1' : '0',
           apply_oc_on_boot: sim.ocBoot ? '1' : '0',
@@ -542,8 +543,12 @@
         };
       case 'set-config': {
         if (a0 === 'apply_safe_on_boot') sim.safeBoot = a1 === '1';
-        else if (a0 === 'apply_oc_on_boot') sim.ocBoot = a1 === '1';
-        else if (a0 === 'thermal_maintain_enabled') {
+        else if (a0 === 'apply_oc_on_boot') {
+          if (a1 === '1' && (sim.bootNotice || sim.bootGuard >= 2)) {
+            return { ok: false, target: `config.${a0}`, applied: sim.ocBoot ? '1' : '0', code: 1, message: 'Boot guard is latched. Use Reset Boot Guard first; risky apply-on-boot stays OFF.' };
+          }
+          sim.ocBoot = a1 === '1';
+        } else if (a0 === 'thermal_maintain_enabled') {
           sim.maintainEnabled = a1 === '1';
           sim.daemonLog.push(`[preview] Daemon ${sim.maintainEnabled ? 'started' : 'stopped'}`);
         } else if (a0 === 'thermal_maintain_interval') sim.maintainInterval = Number(a1);
@@ -555,7 +560,34 @@
         return { ok: true, message: 'Restored HeliosKernel 4GB VM defaults (100/0/5/15).' };
       case 'reset-boot-guard':
         sim.bootGuard = 0;
-        return { ok: true, message: 'Boot guard counter reset.' };
+        sim.bootNotice = '';
+        sim.ocBoot = false;
+        return { ok: true, message: 'Boot guard reset; OC/voltage/EEM apply-on-boot is OFF. Review settings before re-enabling it.' };
+      case 'disarm-boot':
+        sim.safeBoot = false;
+        sim.ocBoot = false;
+        sim.maintainEnabled = false;
+        sim.bootGuard = 0;
+        sim.bootNotice = '';
+        return { ok: true, message: 'Preview boot apply and thermal daemon disarmed; saved tuning values were preserved.' };
+      case 'boot-apply':
+        if (sim.ocBoot) {
+          if (sim.bootNotice || sim.bootGuard >= 2) {
+            sim.bootGuard = 2;
+            sim.ocBoot = false;
+            sim.bootNotice = 'Boot guard LATCHED. Risky apply-on-boot is OFF; reset the guard before deliberately re-enabling it.';
+          } else {
+            sim.bootGuard += 1;
+          }
+        }
+        return { ok: true, message: sim.bootNotice || `Preview boot apply complete (guard ${sim.bootGuard}/2).` };
+      case 'boot-mark-ok':
+        if (sim.bootNotice) {
+          sim.ocBoot = false;
+          return { ok: true, message: 'Latched boot guard left intact; risky apply-on-boot remains OFF.' };
+        }
+        sim.bootGuard = 0;
+        return { ok: true, message: 'Ordinary incomplete-boot count cleared after the stability window.' };
       case 'reset-stock':
         sim.littleKhz = 0; sim.bigKhz = 0; sim.littleUv = 0; sim.bigUv = 0; sim.cpuCheck = 'Y';
         sim.eemOffset = [0, 0, 0, 0]; sim.eemClamp = [0, 0, 0, 0];
@@ -651,13 +683,21 @@
         sim.vfsPressure = Number(args[4]);
         return { ok: true, message: `Applied VM values (${a0}/${a1}/${a2}/${args[3]}, vfs=${args[4]}).` };
       case 'set-config-batch': {
+        const pairs = args.map((kv) => {
+          const text = String(kv);
+          const i = text.indexOf('=');
+          return i > 0 ? [text.slice(0, i), text.slice(i + 1)] : null;
+        });
+        if (pairs.some((pair) => !pair)) return { ok: false, code: 22, message: 'Expected key=value pairs.' };
+        // Preflight the risky re-arm before changing any Preview flag.
+        if (pairs.some(([key, value]) => key === 'apply_oc_on_boot' && value === '1' && (sim.bootNotice || sim.bootGuard >= 2))) {
+          return { ok: false, code: 1, message: 'Boot guard is latched; import was not applied. Reset the guard first.' };
+        }
         let cnt = 0;
-        for (const kv of args) {
-          const i = String(kv).indexOf('=');
-          if (i > 0) {
-            simExec('set-config', [kv.slice(0, i), kv.slice(i + 1)]);
-            cnt++;
-          }
+        for (const [key, value] of pairs) {
+          const result = simExec('set-config', [key, value]);
+          if (!result.ok) return result;
+          cnt++;
         }
         return { ok: true, message: `Saved ${cnt} setting(s).` };
       }

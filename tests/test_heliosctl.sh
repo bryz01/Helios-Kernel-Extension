@@ -39,6 +39,18 @@ assert_file_eq() {
     fi
 }
 
+assert_saved_eq() {
+    _label="$1"
+    _key="$2"
+    _want="$3"
+    _json="$(run_ctl export-config)"
+    if printf '%s' "$_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert str(d["saved"].get(sys.argv[1], "")) == sys.argv[2]' "$_key" "$_want" 2>/dev/null; then
+        ok "$_label"
+    else
+        fail "$_label (config: $_json)"
+    fi
+}
+
 echo "== 1. Syntax checks =="
 for f in "$CTL" "$REPO_ROOT/module/customize.sh" "$REPO_ROOT/module/service.sh" "$REPO_ROOT/module/action.sh" "$REPO_ROOT/module/uninstall.sh"; do
     if sh -n "$f"; then ok "sh -n $(basename "$f")"; else fail "sh -n $(basename "$f")"; fi
@@ -67,8 +79,11 @@ mkdir -p \
     "$MOCK/proc/sys/net/ipv4" \
     "$MOCK/proc/sys/net/core" \
     "$MOCK/proc/sys/vm" \
+    "$MOCK/prop" \
     "$MOCK/data/adb/helios_ext"
 
+# Android property mirror used by boot_completed() in the mock root.
+printf '1\n' > "$MOCK/prop/sys.boot_completed"
 printf '5.10.233-HeliosKernel\n' > "$MOCK/uname_r"
 printf 'Permissive\n' > "$MOCK/selinux"
 printf 'ro.product.model=SM-A075F\nro.product.device=a07\nro.build.version.release=15\n' > "$MOCK/build.prop"
@@ -277,21 +292,196 @@ assert_file_eq "vm page-cluster 0" "$MOCK/proc/sys/vm/page-cluster" "0"
 assert_file_eq "vm dirty_bg 5" "$MOCK/proc/sys/vm/dirty_background_ratio" "5"
 assert_file_eq "vm dirty_ratio 15" "$MOCK/proc/sys/vm/dirty_ratio" "15"
 
-echo "== 9. Bootloop guard =="
+echo "== 9. Boot completion, latched guard & explicit disarm =="
+# Start with a known configuration and a cleared guard.
+run_ctl reset-boot-guard >/dev/null
+run_ctl reset-stock >/dev/null
+run_ctl set-cpu-oc little_khz 2400000 >/dev/null
+run_ctl set-cpu-oc big_khz 2500000 >/dev/null
+run_ctl set-gpu oc_khz 1250000 >/dev/null
+
+# Neither safe nor risky writers may run before Android confirms boot completion.
+run_ctl set-config apply_safe_on_boot 1 >/dev/null
 run_ctl set-config apply_oc_on_boot 1 >/dev/null
+run_ctl set-gov 0 performance >/dev/null
+printf 'schedutil\n' > "$MOCK/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
 printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz"
-run_ctl boot-apply
-assert_file_eq "boot-apply 1 applies OC and sets guard=1" "$MOCK/data/adb/helios_ext/boot_guard" "1"
-assert_file_eq "boot-apply 1 restored little_khz=2400000" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
+printf '0\n' > "$MOCK/prop/sys.boot_completed"
+if run_ctl boot-apply >/dev/null 2>&1; then
+    fail "incomplete boot is rejected"
+else
+    ok "incomplete boot is rejected"
+fi
+assert_file_eq "incomplete boot does not apply safe settings" "$MOCK/sys/devices/system/cpu/cpufreq/policy0/scaling_governor" "schedutil"
+assert_file_eq "incomplete boot does not apply OC" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "0"
+assert_file_eq "incomplete boot does not increment guard" "$MOCK/data/adb/helios_ext/boot_guard" "0"
+printf '1\n' > "$MOCK/prop/sys.boot_completed"
+run_ctl set-config apply_safe_on_boot 0 >/dev/null
+
+# Two incomplete boots may apply while the stability window is pending; the
+# next incomplete boot must trip and latch rather than apply a third time.
 printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz"
-run_ctl boot-apply
+run_ctl boot-apply >/dev/null
+assert_file_eq "boot-apply 1 sets guard=1" "$MOCK/data/adb/helios_ext/boot_guard" "1"
+assert_file_eq "boot-apply 1 applies saved little clock" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
+printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz"
+run_ctl boot-apply >/dev/null
 assert_file_eq "boot-apply 2 sets guard=2" "$MOCK/data/adb/helios_ext/boot_guard" "2"
 printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz"
-run_ctl boot-apply
-assert_file_eq "boot-apply 3 skips OC when guard>=2" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "0"
-if [ -f "$MOCK/data/adb/helios_ext/boot_notice" ]; then ok "boot_notice created"; else fail "boot_notice missing"; fi
+run_ctl boot-apply >/dev/null
+assert_file_eq "boot-apply 3 skips OC after guard trip" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "0"
+assert_file_eq "guard trip leaves counter latched" "$MOCK/data/adb/helios_ext/boot_guard" "2"
+assert_saved_eq "guard trip disarms risky boot apply" "apply_oc_on_boot" "0"
+if [ -s "$MOCK/data/adb/helios_ext/boot_notice" ]; then ok "guard trip creates a persistent notice"; else fail "guard trip notice missing"; fi
+
+# The delayed callback must not clear a real trip or re-arm the saved OC.
+run_ctl boot-mark-ok >/dev/null
+assert_file_eq "boot-mark-ok cannot clear a latched trip" "$MOCK/data/adb/helios_ext/boot_guard" "2"
+assert_saved_eq "boot-mark-ok cannot re-arm risky boot apply" "apply_oc_on_boot" "0"
+REARM_JSON="$(run_ctl set-config apply_oc_on_boot 1 || true)"
+assert_json_ok "latched guard rejects direct re-arm" "$REARM_JSON" "False"
+assert_saved_eq "rejected re-arm leaves flag off" "apply_oc_on_boot" "0"
+BATCH_REARM_JSON="$(run_ctl set-config-batch thermal_maintain_interval=30 apply_oc_on_boot=1 || true)"
+assert_json_ok "latched guard rejects batch re-arm before writes" "$BATCH_REARM_JSON" "False"
+assert_saved_eq "batch re-arm does not change interval" "thermal_maintain_interval" "15"
+
+# Explicit reset clears the latch but deliberately leaves risky boot apply OFF;
+# saved tuning survives for review and a separate manual opt-in.
 run_ctl reset-boot-guard >/dev/null
 assert_file_eq "reset-boot-guard zeroes counter" "$MOCK/data/adb/helios_ext/boot_guard" "0"
+assert_saved_eq "reset-boot-guard keeps risky boot apply off" "apply_oc_on_boot" "0"
+assert_saved_eq "reset-boot-guard preserves saved little clock" "cpu_little_khz" "2400000"
+if [ ! -e "$MOCK/data/adb/helios_ext/boot_notice" ]; then ok "reset-boot-guard clears latched notice"; else fail "reset-boot-guard left notice"; fi
+printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz"
+run_ctl boot-apply >/dev/null
+assert_file_eq "reset alone does not re-apply saved OC" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "0"
+run_ctl set-config apply_oc_on_boot 1 >/dev/null
+assert_saved_eq "manual opt-in works after explicit reset" "apply_oc_on_boot" "1"
+run_ctl reset-boot-guard >/dev/null
+
+# A partial OC/EEM application must fail, roll live clocks toward stock, latch,
+# and preserve the saved recipe instead of logging success or erasing it.
+run_ctl reset-stock >/dev/null
+run_ctl set-cpu-oc little_khz 2400000 >/dev/null
+run_ctl set-cpu-oc big_khz 2500000 >/dev/null
+run_ctl set-gpu oc_khz 1250000 >/dev/null
+run_ctl set-eem offset 0 -2 >/dev/null
+run_ctl set-config apply_oc_on_boot 1 >/dev/null
+mv "$MOCK/proc/eem/eem_offset" "$MOCK/proc/eem/eem_offset.off"
+mkdir "$MOCK/proc/eem/eem_offset"
+if run_ctl boot-apply >/dev/null 2>&1; then
+    fail "EEM writer failure fails boot apply"
+else
+    ok "EEM writer failure fails boot apply"
+fi
+assert_file_eq "writer failure rolls little clock to stock" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "0"
+assert_file_eq "writer failure rolls big clock to stock" "$MOCK/sys/module/helioz_cpu_oc/parameters/big_khz" "0"
+assert_file_eq "writer failure rolls GPU clock to stock" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/oc_khz" "0"
+assert_saved_eq "writer failure disarms risky boot apply" "apply_oc_on_boot" "0"
+assert_saved_eq "writer failure preserves saved little clock" "cpu_little_khz" "2400000"
+assert_saved_eq "writer failure preserves saved big clock" "cpu_big_khz" "2500000"
+assert_saved_eq "writer failure preserves saved GPU clock" "gpu_oc_khz" "1250000"
+assert_file_eq "writer failure latches guard" "$MOCK/data/adb/helios_ext/boot_guard" "2"
+if grep -q 'eem_offset_0' "$MOCK/data/adb/helios_ext/boot_notice"; then ok "writer failure identifies failed EEM stage"; else fail "writer failure notice lacks failed stage"; fi
+rmdir "$MOCK/proc/eem/eem_offset"
+mv "$MOCK/proc/eem/eem_offset.off" "$MOCK/proc/eem/eem_offset"
+run_ctl reset-boot-guard >/dev/null
+run_ctl reset-stock >/dev/null
+
+# Installation/update uses the same disarm operation and preserves tuning values.
+run_ctl set-cpu-oc little_khz 2300000 >/dev/null
+run_ctl set-config apply_safe_on_boot 1 >/dev/null
+run_ctl set-config apply_oc_on_boot 1 >/dev/null
+sed -i 's/^thermal_maintain_enabled=.*/thermal_maintain_enabled=1/' "$MOCK/data/adb/helios_ext/config.conf"
+run_ctl disarm-boot >/dev/null
+assert_saved_eq "update disarm turns safe boot apply off" "apply_safe_on_boot" "0"
+assert_saved_eq "update disarm turns risky boot apply off" "apply_oc_on_boot" "0"
+assert_saved_eq "update disarm turns thermal daemon off" "thermal_maintain_enabled" "0"
+assert_saved_eq "update disarm preserves saved tuning" "cpu_little_khz" "2300000"
+
+# Execute the real installer logic with only absolute paths redirected to the
+# mock root; this covers the update path, not just the disarm command itself.
+run_ctl set-config apply_safe_on_boot 1 >/dev/null
+run_ctl set-config apply_oc_on_boot 1 >/dev/null
+sed -i 's/^thermal_maintain_enabled=.*/thermal_maintain_enabled=1/' "$MOCK/data/adb/helios_ext/config.conf"
+mkdir -p "$MOCK/installer-bin"
+cat > "$MOCK/installer-bin/ui_print" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*"
+EOF
+cat > "$MOCK/installer-bin/set_perm" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$MOCK/installer-bin/ui_print" "$MOCK/installer-bin/set_perm"
+sed -e 's#/system/bin/sh#sh#g' -e "s#/data/adb/helios_ext#$MOCK/data/adb/helios_ext#g" \
+    "$REPO_ROOT/module/customize.sh" > "$MOCK/customize-test.sh"
+if (PATH="$MOCK/installer-bin:$PATH" HELIOS_SYS_ROOT="$MOCK" MODPATH="$REPO_ROOT/module" ARCH=arm64 \
+    sh "$MOCK/customize-test.sh" >"$MOCK/installer.log" 2>&1); then
+    ok "installer update completes with mock root"
+else
+    fail "installer update failed: $(cat "$MOCK/installer.log")"
+fi
+assert_saved_eq "installer update turns safe boot apply off" "apply_safe_on_boot" "0"
+assert_saved_eq "installer update turns risky boot apply off" "apply_oc_on_boot" "0"
+assert_saved_eq "installer update turns thermal daemon off" "thermal_maintain_enabled" "0"
+assert_saved_eq "installer update preserves saved tuning" "cpu_little_khz" "2300000"
+
+# Exercise service.sh's timeout path with fake property/sleep commands. The
+# CLI also checks completion, so the expected clean exit proves the service did
+# not fall through and invoke boot-apply after its wait expired.
+run_ctl reset-boot-guard >/dev/null
+run_ctl reset-stock >/dev/null
+run_ctl set-cpu-oc little_khz 2400000 >/dev/null
+run_ctl set-config apply_safe_on_boot 1 >/dev/null
+run_ctl set-config apply_oc_on_boot 1 >/dev/null
+run_ctl set-gov 0 performance >/dev/null
+printf 'schedutil\n' > "$MOCK/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
+printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz"
+printf '0\n' > "$MOCK/prop/sys.boot_completed"
+mkdir -p "$MOCK/service-root/bin" "$MOCK/service-bin"
+ln -s "$CTL" "$MOCK/service-root/bin/heliosctl"
+sed 's#/system/bin/sh#sh#g' "$REPO_ROOT/module/service.sh" > "$MOCK/service-root/service.sh"
+cat > "$MOCK/service-bin/getprop" <<'EOF'
+#!/bin/sh
+[ "$1" = "sys.boot_completed" ] || exit 0
+cat "$HELIOS_SYS_ROOT/prop/sys.boot_completed"
+EOF
+cat > "$MOCK/service-bin/sleep" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$MOCK/service-bin/getprop" "$MOCK/service-bin/sleep"
+if (PATH="$MOCK/service-bin:$PATH" HELIOS_SYS_ROOT="$MOCK" \
+    sh "$MOCK/service-root/service.sh" >"$MOCK/service.log" 2>&1); then
+    ok "service timeout exits without applying settings"
+else
+    fail "service timeout fell through to boot apply: $(cat "$MOCK/service.log")"
+fi
+assert_file_eq "service timeout leaves safe settings untouched" "$MOCK/sys/devices/system/cpu/cpufreq/policy0/scaling_governor" "schedutil"
+assert_file_eq "service timeout leaves OC untouched" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "0"
+assert_file_eq "service timeout leaves guard untouched" "$MOCK/data/adb/helios_ext/boot_guard" "0"
+printf '1\n' > "$MOCK/prop/sys.boot_completed"
+run_ctl reset-boot-guard >/dev/null
+run_ctl reset-stock >/dev/null
+
+# Fault-inject config persistence separately from kernel-node writes.
+mv "$MOCK/data/adb/helios_ext/config.conf" "$MOCK/data/adb/helios_ext/config.conf.good"
+mkdir "$MOCK/data/adb/helios_ext/config.conf"
+PERSIST_JSON="$(run_ctl set-cpu-oc little_khz 2400000 || true)"
+assert_json_ok "config persistence failure is returned by CPU writer" "$PERSIST_JSON" "False"
+assert_file_eq "persistence failure does not hide the live kernel write" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
+printf '0\n' > "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz"
+if run_ctl boot-apply >/dev/null 2>&1; then
+    fail "boot apply fails closed when config is unavailable"
+else
+    ok "boot apply fails closed when config is unavailable"
+fi
+assert_file_eq "unavailable config prevents OC application" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "0"
+rmdir "$MOCK/data/adb/helios_ext/config.conf"
+mv "$MOCK/data/adb/helios_ext/config.conf.good" "$MOCK/data/adb/helios_ext/config.conf"
+run_ctl set-cpu-oc little_khz 0 >/dev/null
+run_ctl reset-stock >/dev/null
 
 echo "== 10. Reset to stock & missing /proc/eem =="
 run_ctl set-eem offset 2 4 >/dev/null
@@ -353,6 +543,48 @@ assert.strictEqual(gpu.oppRows[0].power, 1620);
 assert.strictEqual(gpu.limitRows[0].name, 'THERMAL_AP');
 console.log('  [PASS] parsers.js assertions passed');
 " && PASS=$((PASS + 1)) || fail "parsers.js unit tests"
+
+echo "== 11b. Preview boot-guard state machine =="
+if node -e '
+const assert = require("assert");
+global.window = global;
+require(process.argv[1]);
+const bridge = global.HeliosBridge;
+(async () => {
+  let r = await bridge.call("set-cpu-oc", "little_khz", "2400000");
+  assert.strictEqual(r.ok, true);
+  r = await bridge.call("set-config", "apply_oc_on_boot", "1");
+  assert.strictEqual(r.ok, true);
+  await bridge.call("boot-apply");
+  await bridge.call("boot-apply");
+  await bridge.call("boot-apply");
+  let s = await bridge.call("status");
+  assert.strictEqual(s.config.boot_guard_count, 2);
+  assert(s.config.boot_notice);
+  assert.strictEqual(s.config.apply_oc_on_boot, false);
+  await bridge.call("boot-mark-ok");
+  s = await bridge.call("status");
+  assert.strictEqual(s.config.boot_guard_count, 2);
+  assert(s.config.boot_notice);
+  r = await bridge.call("set-config", "apply_oc_on_boot", "1");
+  assert.strictEqual(r.ok, false);
+  await bridge.call("reset-boot-guard");
+  s = await bridge.call("status");
+  assert.strictEqual(s.config.boot_guard_count, 0);
+  assert.strictEqual(s.config.boot_notice, "");
+  assert.strictEqual(s.config.apply_oc_on_boot, false);
+  assert.strictEqual(s.config.saved.cpu_little_khz, "2400000");
+  await bridge.call("set-config", "apply_safe_on_boot", "1");
+  await bridge.call("disarm-boot");
+  s = await bridge.call("status");
+  assert.strictEqual(s.config.apply_safe_on_boot, false);
+  assert.strictEqual(s.config.apply_oc_on_boot, false);
+})().catch((error) => { console.error(error); process.exit(1); });
+' "$REPO_ROOT/module/webroot/bridge.js"; then
+    ok "Preview latch, timed callback, reset and disarm match CLI semantics"
+else
+    fail "Preview boot-guard state machine"
+fi
 
 echo "== 12. New module features (battery, cpufreq, storage, vfs, drop-caches, diag, dmesg) =="
 if printf '%s' "$STATUS_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['battery']['capacity']=='82' and d['battery']['health']=='Good' and len(d['cpufreq']['policies'])==2 and d['cpufreq']['loadavg']=='1.25 1.40 1.15' and d['storage']['device']=='mmcblk0' and d['storage']['scheduler']=='mq-deadline' and d['vm']['vfs_cache_pressure']=='100'" 2>/dev/null; then

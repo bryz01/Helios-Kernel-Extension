@@ -7,20 +7,32 @@ CTL="$MODDIR/bin/heliosctl"
 
 [ -f "$CTL" ] || exit 0
 
-# Wait for Android boot completion (timeout ~180s to avoid hanging forever)
+# Wait for Android boot completion (timeout ~180s to avoid hanging forever).
 _wait=0
 while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ $_wait -lt 90 ]; do
     sleep 2
     _wait=$(( _wait + 1 ))
 done
 
+# A timeout is not proof of boot completion. Fail closed rather than applying
+# saved settings into a partially initialized kernel.
+if [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ]; then
+    echo "Helios: boot completion not confirmed; skipped boot apply" >&2
+    exit 0
+fi
+
 # Give MediaTek/Samsung init services a few seconds to settle sysfs/procfs & modules
 sleep 5
 
-# Apply saved settings (safe always gated by apply_safe_on_boot; OC/volt/EEM gated by apply_oc_on_boot + boot guard)
-/system/bin/sh "$CTL" boot-apply </dev/null >/dev/null 2>&1
+# heliosctl repeats the completion check immediately before any writer runs.
+# Safe settings are gated by apply_safe_on_boot; OC/volt/EEM by apply_oc_on_boot + guard.
+if ! /system/bin/sh "$CTL" boot-apply </dev/null >/dev/null 2>&1; then
+    echo "Helios: boot apply failed or was blocked; see boot_notice/daemon log" >&2
+    exit 1
+fi
 
-# Reset bootloop guard only after the device has stayed stable for 90s post-boot
+# Clear only an ordinary incomplete-boot count after 90s. A latched notice is
+# deliberately left intact by boot-mark-ok and cannot be re-armed by this timer.
 (
     sleep 90
     /system/bin/sh "$CTL" boot-mark-ok </dev/null >/dev/null 2>&1

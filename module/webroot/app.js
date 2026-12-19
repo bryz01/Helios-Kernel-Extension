@@ -402,6 +402,9 @@
           await refresh(true, true, scope);
         }
       } else {
+        // Read back the real state after a rejected write (notably a latched
+        // boot-guard toggle), rather than leaving the checkbox visually armed.
+        if (status && status.ok) applyStatus(status, scope);
         toast((res && res.message) || `Failed: ${cmd}`, 'err');
       }
       return res;
@@ -477,9 +480,9 @@
     $('pageSub').textContent = `${s.device.model} · ${s.device.kernel}`;
     $('pageSub').title = $('pageSub').textContent;
     badge.title = `${live ? 'Live Root' : 'Preview'}${msTag} · ${badge.title}`;
-    const hasNotice = !!(s.config.boot_notice || s.config.boot_guard_count >= 2);
+    const hasNotice = !!s.config.boot_notice;
     $('bootNoticeBanner').classList.toggle('hidden', !hasNotice);
-    if (hasNotice) $('bootNoticeText').textContent = s.config.boot_notice || `Boot guard tripped (${s.config.boot_guard_count}/2)`;
+    if (hasNotice) $('bootNoticeText').textContent = s.config.boot_notice;
   }
 
   function renderOverview(s) {
@@ -900,8 +903,12 @@
   function renderSettings(s) {
     $('cfgSafeBoot').checked = !!s.config.apply_safe_on_boot;
     $('cfgOcBoot').checked = !!s.config.apply_oc_on_boot;
-    $('bootGuardPill').textContent = `Guard: ${s.config.boot_guard_count || 0} / 2`;
-    $('bootGuardPill').className = `pill ${s.config.boot_guard_count >= 2 ? 'pill-danger' : 'pill-emerald'}`;
+    const guardCount = Number(s.config.boot_guard_count) || 0;
+    const guardLatched = !!s.config.boot_notice;
+    const guardBlocked = guardLatched || guardCount >= 2;
+    $('bootGuardPill').textContent = guardLatched ? 'Guard: LATCHED' : `Guard: ${guardCount} / 2`;
+    $('bootGuardPill').className = `pill ${guardBlocked ? 'pill-danger' : 'pill-emerald'}`;
+    $('cfgOcBoot').title = guardBlocked ? 'Reset the guard before re-enabling risky boot apply.' : '';
   }
 
   /* ---------------- Portable CPU / GPU Presets ---------------- */
@@ -1575,6 +1582,7 @@
     $('cfgSafeBoot').addEventListener('change', (e) => execAndRefresh('set-config', 'apply_safe_on_boot', e.target.checked ? '1' : '0'));
     $('cfgOcBoot').addEventListener('change', (e) => execAndRefresh('set-config', 'apply_oc_on_boot', e.target.checked ? '1' : '0'));
     $('btnResetGuard').addEventListener('click', () => execAndRefresh('reset-boot-guard'));
+    $('btnDisarmBoot').addEventListener('click', () => execAndRefresh('disarm-boot'));
     $('btnResetAllStock').addEventListener('click', () => execAndRefresh('reset-stock'));
     $('pollIntervalSelect').addEventListener('change', (e) => { state.pollMs = Number(e.target.value); restartPolling(); });
     $('btnExportCfg').addEventListener('click', async () => {

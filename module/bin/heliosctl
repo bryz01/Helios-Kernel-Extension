@@ -45,7 +45,7 @@ ensure_config_dir() {
         chmod 700 "$CONFIG_DIR" 2>/dev/null || true
     fi
     if [ ! -f "$CONFIG_FILE" ]; then
-        write_default_config
+        write_default_config || return 1
     fi
     return 0
 }
@@ -112,7 +112,12 @@ io_read_ahead_kb=
 cpu_gov_0=
 cpu_gov_6=
 EOF
+    _WDC_RC=$?
+    if [ "$_WDC_RC" -ne 0 ]; then
+        return "$_WDC_RC"
+    fi
     chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+    return 0
 }
 
 # Zero-fork output builtin: mksh lacks builtin printf (execs Toybox /system/bin/printf ~15ms/call!),
@@ -205,28 +210,38 @@ cfg_get() {
 }
 
 cfg_set() {
-    _key="$1"
-    _val="$2"
+    _CS_KEY="$1"
+    _CS_VAL="$2"
     ensure_config_dir || return 1
-    case "$_key" in
-        *[!a-zA-Z0-9_]*) return 1 ;;
+    case "$_CS_KEY" in
+        ''|*[!a-zA-Z0-9_]*) return 1 ;;
     esac
-    _tmp="${CONFIG_FILE}.tmp.$$"
+    _CS_TMP="${CONFIG_FILE}.tmp.$$"
     if [ -f "$CONFIG_FILE" ]; then
-        awk -F= -v k="$_key" -v v="$_val" '
+        if ! awk -F= -v k="$_CS_KEY" -v v="$_CS_VAL" '
             BEGIN { found = 0 }
             $1 == k { print k "=" v; found = 1; next }
             { print }
             END { if (!found) print k "=" v }
-        ' "$CONFIG_FILE" > "$_tmp" 2>/dev/null && mv "$_tmp" "$CONFIG_FILE"
+        ' "$CONFIG_FILE" > "$_CS_TMP" 2>/dev/null; then
+            rm -f "$_CS_TMP" 2>/dev/null || true
+            return 1
+        fi
+        if ! mv "$_CS_TMP" "$CONFIG_FILE" 2>/dev/null; then
+            rm -f "$_CS_TMP" 2>/dev/null || true
+            return 1
+        fi
     else
-        printf '%s=%s\n' "$_key" "$_val" > "$CONFIG_FILE"
+        if ! printf '%s=%s\n' "$_CS_KEY" "$_CS_VAL" > "$CONFIG_FILE" 2>/dev/null; then
+            return 1
+        fi
     fi
-    rm -f "$_tmp" 2>/dev/null || true
+    rm -f "$_CS_TMP" 2>/dev/null || true
     chmod 600 "$CONFIG_FILE" 2>/dev/null || true
     if [ "$_CFG_CACHE_LOADED" -eq 1 ]; then
-        eval "_CC_${_key}=\"\$_val\""
+        eval "_CC_${_CS_KEY}=\"\$_CS_VAL\""
     fi
+    return 0
 }
 
 js_set() {
@@ -375,6 +390,25 @@ read_one() {
     if IFS= read -r _ro_val < "$1" 2>/dev/null || [ -n "$_ro_val" ]; then
         printf '%s' "${_ro_val%"$_CR"}"
         return 0
+    fi
+    return 1
+}
+
+boot_completed() {
+    # The mock root mirrors Android's property in prop/sys.boot_completed.
+    if [ -n "$SYS_ROOT" ]; then
+        [ "$(read_one "$SYS_ROOT/prop/sys.boot_completed" 2>/dev/null || true)" = "1" ]
+    else
+        [ "$(getprop sys.boot_completed 2>/dev/null || true)" = "1" ]
+    fi
+}
+
+boot_guard_latched() {
+    [ -f "$BOOT_NOTICE_FILE" ] && return 0
+    if [ -f "$BOOT_GUARD_FILE" ]; then
+        _BGL_COUNT="$(read_one "$BOOT_GUARD_FILE" 2>/dev/null || true)"
+        is_uint "$_BGL_COUNT" || return 0
+        [ "$_BGL_COUNT" -ge 2 ] && return 0
     fi
     return 1
 }
@@ -1081,7 +1115,10 @@ cmd_set_cpu_oc() {
             _path="$CPU_OC_DIR/$_param"
             if write_node "$_path" "$_val"; then
                 _app="$(read_one "$_path" 2>/dev/null || printf '%s' "$_val")"
-                cfg_set "cpu_${_param}" "$_app"
+                if ! cfg_set "cpu_${_param}" "$_app"; then
+                    write_json_result false "cpu_oc.$_param" "$_val" "$_app" 1 "Kernel write succeeded but config persistence failed; verify settings before reboot."
+                    return 1
+                fi
                 write_json_result true "cpu_oc.$_param" "$_val" "$_app" 0 "Applied cpu_oc.$_param=$_app"
                 return 0
             else
@@ -1100,7 +1137,10 @@ cmd_set_cpu_oc() {
             _path="$CPU_OC_DIR/$_param"
             if write_node "$_path" "$_val"; then
                 _app="$(read_one "$_path" 2>/dev/null || printf '%s' "$_val")"
-                cfg_set "cpu_${_param}" "$_app"
+                if ! cfg_set "cpu_${_param}" "$_app"; then
+                    write_json_result false "cpu_oc.$_param" "$_val" "$_app" 1 "Kernel write succeeded but config persistence failed; verify settings before reboot."
+                    return 1
+                fi
                 write_json_result true "cpu_oc.$_param" "$_val" "$_app" 0 "Applied cpu_oc.$_param=$_app"
                 return 0
             else
@@ -1119,7 +1159,10 @@ cmd_set_cpu_oc() {
             _path="$CPU_OC_DIR/check"
             if write_node "$_path" "$_nv"; then
                 _app="$(read_one "$_path" 2>/dev/null || printf '%s' "$_nv")"
-                cfg_set "cpu_oc_check" "$_app"
+                if ! cfg_set "cpu_oc_check" "$_app"; then
+                    write_json_result false "cpu_oc.check" "$_nv" "$_app" 1 "Kernel write succeeded but config persistence failed; verify settings before reboot."
+                    return 1
+                fi
                 write_json_result true "cpu_oc.check" "$_nv" "$_app" 0 "Applied cpu_oc.check=$_app"
                 return 0
             else
@@ -1158,7 +1201,10 @@ cmd_set_eem() {
         # Refresh MCUPM via eem_cur_volt before reading back hw_offset/hw_clamp
         [ -r "$EEM_DIR/eem_cur_volt" ] && cat "$EEM_DIR/eem_cur_volt" >/dev/null 2>&1 || true
         _line="$(awk -v b="bank ${_bank}:" 'index($0, b)==1 { gsub(/\r/,""); print; exit }' "$_node" 2>/dev/null || true)"
-        cfg_set "$_ckey" "$_steps"
+        if ! cfg_set "$_ckey" "$_steps"; then
+            write_json_result false "eem.$_type.$_bank" "$_steps" "$_line" 1 "EEM write succeeded but config persistence failed; verify settings before reboot."
+            return 1
+        fi
         write_json_result true "eem.$_type.$_bank" "$_steps" "$_line" 0 "Sent bank ${_bank} ${_steps} steps to $_node"
         return 0
     else
@@ -1206,7 +1252,10 @@ cmd_set_gpu() {
     esac
     if write_node "$_path" "$_val"; then
         _app="$(read_one "$_path" 2>/dev/null || printf '%s' "$_val")"
-        cfg_set "$_ckey" "$_app"
+        if ! cfg_set "$_ckey" "$_app"; then
+            write_json_result false "gpu.$_param" "$_val" "$_app" 1 "GPU write succeeded but config persistence failed; verify settings before reboot."
+            return 1
+        fi
         write_json_result true "gpu.$_param" "$_val" "$_app" 0 "Applied gpu.$_param=$_app"
         return 0
     else
@@ -1255,7 +1304,10 @@ cmd_set_thermal() {
     esac
     if write_node "$_path" "$_val"; then
         _app="$(read_one "$_path" 2>/dev/null || printf '%s' "$_val")"
-        [ -n "$_ckey" ] && cfg_set "$_ckey" "$_app"
+        if [ -n "$_ckey" ] && ! cfg_set "$_ckey" "$_app"; then
+            write_json_result false "thermal.$_param" "$_val" "$_app" 1 "Thermal write succeeded but config persistence failed; verify settings before reboot."
+            return 1
+        fi
         write_json_result true "thermal.$_param" "$_val" "$_app" 0 "Applied thermal.$_param=$_app"
         return 0
     else
@@ -1322,7 +1374,10 @@ cmd_set_net() {
     esac
     if write_node "$_path" "$_val"; then
         _app="$(read_one "$_path" 2>/dev/null || printf '%s' "$_val")"
-        cfg_set "$_ckey" "$_app"
+        if ! cfg_set "$_ckey" "$_app"; then
+            write_json_result false "net.$_param" "$_val" "$_app" 1 "Network write succeeded but config persistence failed; verify settings before reboot."
+            return 1
+        fi
         write_json_result true "net.$_param" "$_val" "$_app" 0 "Applied net.$_param=$_app"
         return 0
     else
@@ -1373,7 +1428,10 @@ cmd_set_vm() {
     esac
     if write_node "$_path" "$_val"; then
         _app="$(read_one "$_path" 2>/dev/null || printf '%s' "$_val")"
-        cfg_set "$_ckey" "$_app"
+        if ! cfg_set "$_ckey" "$_app"; then
+            write_json_result false "vm.$_param" "$_val" "$_app" 1 "VM write succeeded but config persistence failed; verify settings before reboot."
+            return 1
+        fi
         write_json_result true "vm.$_param" "$_val" "$_app" 0 "Applied vm.$_param=$_app"
         return 0
     else
@@ -1383,32 +1441,50 @@ cmd_set_vm() {
     fi
 }
 
-cmd_set_config() {
-    _key="$1"
-    _val="$2"
-    case "$_key" in
+validate_config_pair() {
+    _VCP_KEY="$1"
+    _VCP_VAL="$2"
+    _VCP_ERROR=""
+    case "$_VCP_KEY" in
         apply_safe_on_boot|apply_oc_on_boot|thermal_maintain_enabled)
-            case "$_val" in 0|1) ;; *) write_json_result false "config.$_key" "$_val" "" 22 "Must be 0 or 1."; return 1 ;; esac
+            case "$_VCP_VAL" in
+                0|1) ;;
+                *) _VCP_ERROR="Must be 0 or 1."; return 1 ;;
+            esac
             ;;
         thermal_maintain_interval)
-            is_uint "$_val" || { write_json_result false "config.$_key" "$_val" "" 22 "Must be integer seconds (5..120)."; return 1; }
-            if [ "$_val" -lt 5 ] || [ "$_val" -gt 120 ]; then
-                write_json_result false "config.$_key" "$_val" "" 22 "Must be 5..120 seconds."
+            is_uint "$_VCP_VAL" || { _VCP_ERROR="Must be integer seconds (5..120)."; return 1; }
+            if [ "$_VCP_VAL" -lt 5 ] || [ "$_VCP_VAL" -gt 120 ]; then
+                _VCP_ERROR="Must be 5..120 seconds."
                 return 1
             fi
             ;;
         thermal_safety_cutoff_mc)
-            is_uint "$_val" || { write_json_result false "config.$_key" "$_val" "" 22 "Must be 0 (disabled) or 85000..105000 mC."; return 1; }
-            if [ "$_val" -ne 0 ] && { [ "$_val" -lt 85000 ] || [ "$_val" -gt 105000 ]; }; then
-                write_json_result false "config.$_key" "$_val" "" 22 "Must be 0 or 85000..105000 mC."
+            is_uint "$_VCP_VAL" || { _VCP_ERROR="Must be 0 (disabled) or 85000..105000 mC."; return 1; }
+            if [ "$_VCP_VAL" -ne 0 ] && { [ "$_VCP_VAL" -lt 85000 ] || [ "$_VCP_VAL" -gt 105000 ]; }; then
+                _VCP_ERROR="Must be 0 or 85000..105000 mC."
                 return 1
             fi
             ;;
         *)
-            write_json_result false "config.$_key" "$_val" "" 22 "Unknown config key."
+            _VCP_ERROR="Unknown config key."
             return 1
             ;;
     esac
+    return 0
+}
+
+cmd_set_config() {
+    _key="$1"
+    _val="$2"
+    if ! validate_config_pair "$_key" "$_val"; then
+        write_json_result false "config.$_key" "$_val" "" 22 "$_VCP_ERROR"
+        return 1
+    fi
+    if [ "$_key" = "apply_oc_on_boot" ] && [ "$_val" = "1" ] && boot_guard_latched; then
+        write_json_result false "config.$_key" "$_val" "" 1 "Boot guard is latched. Use Reset Boot Guard first; risky apply-on-boot stays OFF."
+        return 1
+    fi
     cfg_set "$_key" "$_val" || { write_json_result false "config.$_key" "$_val" "" 1 "Failed writing config."; return 1; }
     if [ "$_key" = "thermal_maintain_enabled" ]; then
         if [ "$_val" = "1" ]; then
@@ -1443,7 +1519,10 @@ cmd_set_governor() {
     fi
     if write_node "$_pdir/scaling_governor" "$_gov"; then
         _app="$(read_one "$_pdir/scaling_governor" 2>/dev/null || printf '%s' "$_gov")"
-        cfg_set "cpu_gov_${_pol}" "$_app"
+        if ! cfg_set "cpu_gov_${_pol}" "$_app"; then
+            write_json_result false "cpufreq.gov.$_pol" "$_gov" "$_app" 1 "Governor write succeeded but config persistence failed; verify settings before reboot."
+            return 1
+        fi
         write_json_result true "cpufreq.gov.$_pol" "$_gov" "$_app" 0 "Set policy${_pol} governor to $_app"
         return 0
     else
@@ -1494,7 +1573,10 @@ cmd_set_io() {
     esac
     if write_node "$_path" "$_val"; then
         _app="$(read_one "$_path" 2>/dev/null || printf '%s' "$_val")"
-        cfg_set "$_ckey" "$_val"
+        if ! cfg_set "$_ckey" "$_val"; then
+            write_json_result false "io.$_param" "$_val" "$_app" 1 "I/O write succeeded but config persistence failed; verify settings before reboot."
+            return 1
+        fi
         write_json_result true "io.$_param" "$_val" "$_app" 0 "Set $_dev $_param=$_val"
         return 0
     else
@@ -1565,10 +1647,37 @@ cmd_dmesg_filter() {
 }
 
 cmd_reset_boot_guard() {
-    ensure_config_dir >/dev/null 2>&1 || true
-    printf '0\n' > "$BOOT_GUARD_FILE"
-    rm -f "$BOOT_NOTICE_FILE" 2>/dev/null || true
-    write_json_result true "boot_guard" "0" "0" 0 "Boot guard counter reset."
+    ensure_config_dir >/dev/null 2>&1 || return 1
+    # Resetting a latched guard must never re-arm the settings that caused it.
+    cfg_set apply_oc_on_boot 0 || {
+        write_json_result false "boot_guard" "0" "" 1 "Could not disable risky apply-on-boot; guard was not reset."
+        return 1
+    }
+    if ! printf '0\n' > "$BOOT_GUARD_FILE" 2>/dev/null; then
+        write_json_result false "boot_guard" "0" "" 1 "Could not write the boot guard counter; risky apply-on-boot remains OFF."
+        return 1
+    fi
+    if ! rm -f "$BOOT_NOTICE_FILE" 2>/dev/null; then
+        write_json_result false "boot_guard" "0" "0" 1 "Could not clear the latched boot notice; risky apply-on-boot remains OFF."
+        return 1
+    fi
+    write_json_result true "boot_guard" "0" "0" 0 "Boot guard reset; OC/voltage/EEM apply-on-boot is OFF. Review settings and re-enable it manually."
+}
+
+cmd_disarm_boot() {
+    ensure_config_dir >/dev/null 2>&1 || return 1
+    stop_daemon >/dev/null 2>&1 || true
+    # Installation/update is an explicit safety boundary: preserve tuning values,
+    # but require a fresh opt-in before any automatic boot application.
+    cfg_set apply_oc_on_boot 0 && cfg_set apply_safe_on_boot 0 && cfg_set thermal_maintain_enabled 0 || {
+        write_json_result false "boot" "disarm" "" 1 "Could not persist boot disarm; automatic boot apply may still be enabled."
+        return 1
+    }
+    if ! printf '0\n' > "$BOOT_GUARD_FILE" 2>/dev/null || ! rm -f "$BOOT_NOTICE_FILE" 2>/dev/null; then
+        write_json_result false "boot" "disarm" "" 1 "Could not clear boot guard state; verify apply-on-boot flags before rebooting."
+        return 1
+    fi
+    write_json_result true "boot" "disarmed" "disarmed" 0 "Boot apply and thermal daemon disarmed; saved tuning values were preserved."
 }
 
 cmd_restore_vm_defaults() {
@@ -1780,34 +1889,77 @@ apply_safe_saved() {
     done
 }
 
-apply_oc_saved() {
-    _chk="$(cfg_get cpu_oc_check)"
-    [ -n "$_chk" ] && cmd_set_cpu_oc check "$_chk" >/dev/null 2>&1 || true
+apply_saved_pair() {
+    _ASP_KEY="$1"
+    _ASP_VAL="$2"
+    _ASP_NODE="$3"
+    shift 3
+    [ -n "$_ASP_VAL" ] || return 0
+    # Zero means stock/automatic; an absent optional node is harmless in that case.
+    if [ ! -e "$_ASP_NODE" ] && [ "$_ASP_VAL" = "0" ]; then return 0; fi
+    _AOS_FAIL_KEY="$_ASP_KEY"
+    "$@" >/dev/null 2>&1
+}
 
-    # Apply voltage first when raising, then frequency
+apply_oc_saved() {
+    _AOS_FAIL_KEY=""
+    _chk="$(cfg_get cpu_oc_check)"
+    apply_saved_pair "cpu_oc_check" "$_chk" "$CPU_OC_DIR/check" cmd_set_cpu_oc check "$_chk" || return 1
+
+    # Apply voltage first when raising, then frequency. Stop at the first error.
     for _k in little_uv big_uv little_khz big_khz; do
         _v="$(cfg_get "cpu_${_k}")"
-        [ -n "$_v" ] && cmd_set_cpu_oc "$_k" "$_v" >/dev/null 2>&1 || true
+        apply_saved_pair "cpu_${_k}" "$_v" "$CPU_OC_DIR/$_k" cmd_set_cpu_oc "$_k" "$_v" || return 1
     done
 
-    # Apply EEM clamp then offset per bank
+    # Apply EEM clamp then offset per bank.
     for _b in 0 1 2 3; do
         _cv="$(cfg_get "eem_clamp_${_b}")"
-        [ -n "$_cv" ] && cmd_set_eem clamp "$_b" "$_cv" >/dev/null 2>&1 || true
+        apply_saved_pair "eem_clamp_${_b}" "$_cv" "$EEM_DIR/eem_setclamp" cmd_set_eem clamp "$_b" "$_cv" || return 1
         _ov="$(cfg_get "eem_offset_${_b}")"
-        [ -n "$_ov" ] && cmd_set_eem offset "$_b" "$_ov" >/dev/null 2>&1 || true
+        apply_saved_pair "eem_offset_${_b}" "$_ov" "$EEM_DIR/eem_offset" cmd_set_eem offset "$_b" "$_ov" || return 1
     done
 
-    # GPU: voltage offset, top-row voltage, top-row freq
+    # GPU: voltage offset, top-row voltage, top-row freq.
     _gv="$(cfg_get gpu_volt_steps)"
-    [ -n "$_gv" ] && cmd_set_gpu volt_offset_steps "$_gv" >/dev/null 2>&1 || true
+    apply_saved_pair "gpu_volt_steps" "$_gv" "$GPU_DIR/volt_offset_steps" cmd_set_gpu volt_offset_steps "$_gv" || return 1
     _gu="$(cfg_get gpu_oc_uv)"
-    [ -n "$_gu" ] && cmd_set_gpu oc_uv "$_gu" >/dev/null 2>&1 || true
+    apply_saved_pair "gpu_oc_uv" "$_gu" "$GPU_DIR/oc_uv" cmd_set_gpu oc_uv "$_gu" || return 1
     _gf="$(cfg_get gpu_oc_khz)"
-    [ -n "$_gf" ] && cmd_set_gpu oc_khz "$_gf" >/dev/null 2>&1 || true
+    apply_saved_pair "gpu_oc_khz" "$_gf" "$GPU_DIR/oc_khz" cmd_set_gpu oc_khz "$_gf" || return 1
+    return 0
+}
+
+rollback_boot_clocks() {
+    # Do not use the public setters here: they persist readback and would erase
+    # the saved tuning that the user needs in order to review/retry safely.
+    _RBC_FAILED=0
+    for _RBC_NODE in \
+        "$CPU_OC_DIR/little_khz" \
+        "$CPU_OC_DIR/big_khz" \
+        "$GPU_DIR/oc_khz"; do
+        if [ -e "$_RBC_NODE" ]; then
+            write_node "$_RBC_NODE" 0 >/dev/null 2>&1 || _RBC_FAILED=1
+        fi
+    done
+    return "$_RBC_FAILED"
+}
+
+latch_boot_guard() {
+    _LBG_MESSAGE="$1"
+    _LBG_FAILED=0
+    cfg_set apply_oc_on_boot 0 || _LBG_FAILED=1
+    printf '2\n' > "$BOOT_GUARD_FILE" 2>/dev/null || _LBG_FAILED=1
+    printf '%s\n' "$_LBG_MESSAGE" > "$BOOT_NOTICE_FILE" 2>/dev/null || _LBG_FAILED=1
+    return "$_LBG_FAILED"
 }
 
 cmd_boot_apply() {
+    # Never apply even the "safe" group before Android confirms boot completion.
+    boot_completed || {
+        log_daemon "Boot apply skipped: sys.boot_completed is not 1"
+        return 1
+    }
     ensure_config_dir >/dev/null 2>&1 || return 1
     _safe="$(cfg_get apply_safe_on_boot)"
     _oc="$(cfg_get apply_oc_on_boot)"
@@ -1818,15 +1970,34 @@ cmd_boot_apply() {
     fi
 
     if [ "$_oc" = "1" ]; then
-        _cnt="$(read_one "$BOOT_GUARD_FILE" 2>/dev/null || printf '0')"
-        is_uint "$_cnt" || _cnt=0
-        if [ "$_cnt" -ge 2 ]; then
-            printf 'Boot guard triggered (%d incomplete boots). Skipped CPU/GPU OC, voltage, and EEM apply on this boot. Reset boot guard in WebUI once stable.\n' "$_cnt" > "$BOOT_NOTICE_FILE"
-            log_daemon "Boot guard skipped OC/voltage/EEM (count=$_cnt)"
+        _cnt="0"
+        if [ -f "$BOOT_GUARD_FILE" ]; then
+            _cnt="$(read_one "$BOOT_GUARD_FILE" 2>/dev/null || true)"
+            # A corrupt counter is fail-closed, not a fresh boot.
+            is_uint "$_cnt" || _cnt=2
+        fi
+        if boot_guard_latched; then
+            _LBG_MSG="Boot guard LATCHED (${_cnt} incomplete boots). CPU/GPU OC, voltage, and EEM were not applied; risky apply-on-boot is OFF. Use Reset Boot Guard, review saved values, then deliberately re-enable it."
+            latch_boot_guard "$_LBG_MSG" || return 1
+            log_daemon "Boot guard LATCHED; risky apply-on-boot disabled (count=$_cnt)"
         else
             _next=$(( _cnt + 1 ))
-            printf '%d\n' "$_next" > "$BOOT_GUARD_FILE"
-            apply_oc_saved
+            if ! printf '%d\n' "$_next" > "$BOOT_GUARD_FILE" 2>/dev/null; then
+                latch_boot_guard "Boot guard counter could not be written; risky apply-on-boot disabled." || true
+                return 1
+            fi
+            if ! apply_oc_saved; then
+                _fail="${_AOS_FAIL_KEY:-unknown}"
+                if rollback_boot_clocks; then
+                    _rollback_msg="CPU/GPU clocks returned to stock"
+                else
+                    _rollback_msg="WARNING: clock rollback failed; manually verify CPU/GPU clocks"
+                fi
+                _LBG_MSG="Boot apply failed at ${_fail}. ${_rollback_msg}. Risky apply-on-boot is OFF; voltage/EEM changes are NOT rolled back. Review all readback values before re-enabling."
+                latch_boot_guard "$_LBG_MSG" || true
+                log_daemon "Boot apply failed at $_fail; risky apply-on-boot disabled"
+                return 1
+            fi
             log_daemon "Boot: applied OC/voltage/EEM (guard count now $_next)"
         fi
     fi
@@ -1838,9 +2009,22 @@ cmd_boot_apply() {
 }
 
 cmd_boot_mark_ok() {
+    boot_completed || return 1
     ensure_config_dir >/dev/null 2>&1 || return 1
-    printf '0\n' > "$BOOT_GUARD_FILE"
-    return 0
+    # A real trip/write failure leaves a notice and stays latched. A count of 2
+    # alone is not a trip: that boot may subsequently prove stable for 90s.
+    if [ -f "$BOOT_NOTICE_FILE" ]; then
+        cfg_set apply_oc_on_boot 0 || true
+        return 0
+    fi
+    if [ -f "$BOOT_GUARD_FILE" ]; then
+        _BMOK_CNT="$(read_one "$BOOT_GUARD_FILE" 2>/dev/null || true)"
+        if ! is_uint "$_BMOK_CNT"; then
+            latch_boot_guard "Boot guard counter was invalid; risky apply-on-boot remains OFF." || true
+            return 1
+        fi
+    fi
+    printf '0\n' > "$BOOT_GUARD_FILE" 2>/dev/null
 }
 
 cmd_summary() {
@@ -2146,16 +2330,44 @@ cmd_set_vm_all() {
 }
 
 cmd_set_config_batch() {
-    _cnt=0
+    # Preflight the complete import before changing any flag. In particular, a
+    # latched guard must reject an imported apply_oc_on_boot=1 up front.
     for _kv in "$@"; do
         case "$_kv" in
             *=*)
                 _k="${_kv%%=*}"
                 _v="${_kv#*=}"
-                cmd_set_config "$_k" "$_v" >/dev/null 2>&1 && _cnt=$(( _cnt + 1 )) || true
+                if ! validate_config_pair "$_k" "$_v"; then
+                    write_json_result false "config.$_k" "$_v" "" 22 "$_VCP_ERROR"
+                    return 1
+                fi
+                if [ "$_k" = "apply_oc_on_boot" ] && [ "$_v" = "1" ] && boot_guard_latched; then
+                    write_json_result false "config.$_k" "$_v" "" 1 "Boot guard is latched; import was not applied. Reset the guard first."
+                    return 1
+                fi
+                ;;
+            *)
+                write_json_result false "config.batch" "$_kv" "" 22 "Expected key=value pairs."
+                return 1
                 ;;
         esac
     done
+
+    _cnt=0
+    _batch_failed=0
+    for _kv in "$@"; do
+        _k="${_kv%%=*}"
+        _v="${_kv#*=}"
+        if cmd_set_config "$_k" "$_v" >/dev/null 2>&1; then
+            _cnt=$(( _cnt + 1 ))
+        else
+            _batch_failed=1
+        fi
+    done
+    if [ "$_batch_failed" -ne 0 ]; then
+        write_json_result false "config" "batch" "$_cnt" 1 "One or more settings could not be saved; verify the config before rebooting."
+        return 1
+    fi
     write_json_result true "config" "batch" "$_cnt" 0 "Saved $_cnt setting(s)."
 }
 
@@ -2254,6 +2466,7 @@ dispatch_cmd() {
         set-config)         cmd_set_config "$@" ;;
         set-config-batch)   cmd_set_config_batch "$@" ;;
         reset-boot-guard)   cmd_reset_boot_guard ;;
+        disarm-boot)        cmd_disarm_boot ;;
         restore-vm)         cmd_restore_vm_defaults ;;
         reset-stock)        cmd_reset_all_stock ;;
         daemon-start)       start_daemon && write_json_result true "daemon" "start" "running" 0 "Thermal maintain daemon started." || write_json_result false "daemon" "start" "stopped" 1 "Failed to start daemon." ;;

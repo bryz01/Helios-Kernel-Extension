@@ -112,7 +112,7 @@
         <div>
           <strong>Boot Guard Activated:</strong> <span id="bootNoticeText"></span>
         </div>
-        <button id="btnClearBootGuardBanner" class="btn btn-sm btn-ghost">Reset Guard</button>
+        <button id="btnClearBootGuardBanner" class="btn btn-sm btn-ghost">Reset Guard &amp; Disarm OC</button>
       </div>
 
       <main class="content">
@@ -1045,12 +1045,13 @@
               <div class="control-group row-between">
                 <div>
                   <strong>Apply OC / Voltage / EEM on Boot</strong>
-                  <p class="muted tiny text-amber">Off by default. Protected by Bootloop Guard: skips after 2 incomplete boots (&lt; 90s uptime).</p>
+                  <p class="muted tiny text-amber">Off after install/update or guard reset. After two incomplete boots, the next attempt latches the guard; a trip or write failure keeps risky boot apply OFF until explicit reset.</p>
                 </div>
                 <label class="switch"><input type="checkbox" id="cfgOcBoot"><span class="slider-switch"></span></label>
               </div>
               <div class="stepper-row">
-                <button class="btn btn-sm btn-ghost" id="btnResetGuard">Reset Boot Guard</button>
+                <button class="btn btn-sm btn-ghost" id="btnResetGuard">Reset Guard &amp; Disarm OC</button>
+                <button class="btn btn-sm btn-ghost" id="btnDisarmBoot">Disarm All Boot Apply</button>
                 <button class="btn btn-sm btn-danger" id="btnResetAllStock">Reset Everything to Stock</button>
               </div>
             </div>
