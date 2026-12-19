@@ -434,6 +434,28 @@
     };
   }
 
+  function simConfigError(key, value) {
+    const v = String(value);
+    switch (key) {
+      case 'apply_safe_on_boot':
+      case 'apply_oc_on_boot':
+      case 'thermal_maintain_enabled':
+        return v === '0' || v === '1' ? '' : 'Must be 0 or 1.';
+      case 'thermal_maintain_interval': {
+        if (!/^\d+$/.test(v)) return 'Must be integer seconds (5..120).';
+        const n = Number(v);
+        return Number.isSafeInteger(n) && n >= 5 && n <= 120 ? '' : 'Must be 5..120 seconds.';
+      }
+      case 'thermal_safety_cutoff_mc': {
+        if (!/^\d+$/.test(v)) return 'Must be 0 (disabled) or 85000..105000 mC.';
+        const n = Number(v);
+        return Number.isSafeInteger(n) && (n === 0 || (n >= 85000 && n <= 105000)) ? '' : 'Must be 0 or 85000..105000 mC.';
+      }
+      default:
+        return 'Unknown config key.';
+    }
+  }
+
   function simExec(cmd, args) {
     const [a0, a1, a2] = args;
     switch (cmd) {
@@ -542,6 +564,8 @@
           ].join('\n')
         };
       case 'set-config': {
+        const validationError = simConfigError(a0, a1);
+        if (validationError) return { ok: false, target: `config.${a0}`, requested: String(a1), applied: '', code: 22, message: validationError };
         if (a0 === 'apply_safe_on_boot') sim.safeBoot = a1 === '1';
         else if (a0 === 'apply_oc_on_boot') {
           if (a1 === '1' && (sim.bootNotice || sim.bootGuard >= 2)) {
@@ -689,6 +713,10 @@
           return i > 0 ? [text.slice(0, i), text.slice(i + 1)] : null;
         });
         if (pairs.some((pair) => !pair)) return { ok: false, code: 22, message: 'Expected key=value pairs.' };
+        for (const [key, value] of pairs) {
+          const validationError = simConfigError(key, value);
+          if (validationError) return { ok: false, target: `config.${key}`, requested: value, applied: '', code: 22, message: validationError };
+        }
         // Preflight the risky re-arm before changing any Preview flag.
         if (pairs.some(([key, value]) => key === 'apply_oc_on_boot' && value === '1' && (sim.bootNotice || sim.bootGuard >= 2))) {
           return { ok: false, code: 1, message: 'Boot guard is latched; import was not applied. Reset the guard first.' };

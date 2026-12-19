@@ -395,12 +395,15 @@ read_one() {
 }
 
 boot_completed() {
-    # The mock root mirrors Android's property in prop/sys.boot_completed.
-    if [ -n "$SYS_ROOT" ]; then
-        [ "$(read_one "$SYS_ROOT/prop/sys.boot_completed" 2>/dev/null || true)" = "1" ]
+    # The mock root mirrors Android's property in prop/sys.boot_completed. If a
+    # test provides getprop instead, use it when no mock property file exists.
+    _BC_VALUE=""
+    if [ -n "$SYS_ROOT" ] && [ -r "$SYS_ROOT/prop/sys.boot_completed" ]; then
+        _BC_VALUE="$(read_one "$SYS_ROOT/prop/sys.boot_completed" 2>/dev/null || true)"
     else
-        [ "$(getprop sys.boot_completed 2>/dev/null || true)" = "1" ]
+        _BC_VALUE="$(getprop sys.boot_completed 2>/dev/null || true)"
     fi
+    [ "$_BC_VALUE" = "1" ]
 }
 
 boot_guard_latched() {
