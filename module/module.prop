@@ -3,4 +3,4 @@ name=Helios Kernel Extension
 version=v1.3.0
 versionCode=103
 author=bryz01
-description=Live WebUI & CLI tuner for HeliosKernel (SM-A075F / MT6789): CPU/GPU OC & voltage, portable tuning presets, live blur, EEM, thermal, TCP/qdisc, 4GB VM controls, and fail-closed boot protection.
+description=Offline WebUI & CLI tuner for HeliosKernel (SM-A075F / MT6789): CPU/GPU OC, 60-110 C module thermal controls, runtime-only built-in helioz_limits with warnings, portable presets, optional effects, TCP/qdisc, VM controls, and fail-closed boot protection.

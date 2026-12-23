@@ -69,6 +69,9 @@ ui_print "- Probing HeliosKernel interfaces:"
 [ -r /sys/module/cpufreq_limit/parameters/thermal_ceiling_mc ] \
     && ui_print "  [OK] CPU Thermal Ceiling (cpufreq_limit)" \
     || ui_print "  [--] cpufreq_limit not loaded"
+[ -d /sys/module/helioz_limits/parameters ] \
+    && ui_print "  [OK] Built-in Helioz Limits (runtime only; no boot apply)" \
+    || ui_print "  [--] Built-in helioz_limits not present"
 [ -r /proc/sys/net/ipv4/tcp_congestion_control ] \
     && ui_print "  [OK] TCP Congestion ($(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null))" \
     || ui_print "  [--] TCP sysctl unreadable"

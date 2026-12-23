@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-live-blur="off" data-card-blur="off">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
@@ -9,8 +9,8 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <!-- Full-bleed live blurred artwork backdrop -->
-  <div class="ambient-bg" id="ambientBg" aria-hidden="true">
+  <!-- Optional artwork backdrop; disabled for the default simple layout. -->
+  <div class="ambient-bg disabled" id="ambientBg" aria-hidden="true">
     <div class="ambient-img" id="ambientImg"></div>
     <div class="ambient-vignette"></div>
     <div class="ambient-orbs">
@@ -21,7 +21,7 @@
   </div>
 
   <div class="app-shell">
-    <!-- Sidebar (desktop) / Frosted Bottom Nav (mobile) -->
+    <!-- Sidebar (desktop) / scrollable bottom navigation (mobile) -->
     <nav class="nav-rail" aria-label="Primary navigation">
       <div class="nav-brand">
         <img src="icon.svg" alt="Helios" class="brand-logo" width="34" height="34">
@@ -53,11 +53,11 @@
         </button>
         <button class="nav-item" data-tab="thermal" aria-label="Thermal Control">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg>
-          <span>Therm</span>
+          <span>Thermal</span>
         </button>
         <button class="nav-item" data-tab="network" aria-label="TCP, IO and VM">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
-          <span>Net/IO</span>
+          <span>Network</span>
         </button>
         <button class="nav-item" data-tab="settings" aria-label="Boot, Visuals and Diagnostics">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -104,6 +104,14 @@
             <input type="checkbox" id="simToggleCpuLimit">
             <span>cpufreq_limit.ko</span>
           </label>
+          <label class="mini-toggle" title="Simulate the built-in helioz_limits interface">
+            <input type="checkbox" id="simToggleHeliozLimits" checked>
+            <span>helioz_limits</span>
+          </label>
+          <label class="mini-toggle" title="Simulate firmware heat control availability">
+            <input type="checkbox" id="simToggleHeliozHeat" checked>
+            <span>firmware heat</span>
+          </label>
         </div>
       </div>
 
@@ -118,7 +126,7 @@
       <main class="content">
         <!-- ================= OVERVIEW TAB ================= -->
         <section id="tab-overview" class="tab-panel active">
-          <!-- CINEMATIC HERO SHOWCASE CARD -->
+          <!-- Compact status header; optional artwork is controlled in Settings. -->
           <div class="hero-banner glass-tilt" id="heroBanner">
             <div class="hero-media" id="heroMedia">
               <img src="hero.jpg" alt="Helios Kernel Artwork" class="hero-photo" id="heroPhoto">
@@ -132,8 +140,8 @@
               </div>
               <div class="hero-bottom-row">
                 <div class="hero-headline">
-                  <h2 class="hero-title">HELIOS<span>COMMAND</span></h2>
-                  <p class="hero-desc" id="heroSubtitle">MT6789 · Live CPU/GPU Voltage, EEM Steps, Thermal Floor &amp; TCP Engine</p>
+                  <h2 class="hero-title">Helios <span>Kernel Extension</span></h2>
+                  <p class="hero-desc" id="heroSubtitle">CPU, GPU, EEM, thermal and network controls for MT6789.</p>
                 </div>
                 <div class="hero-mode-bar">
                   <button class="hero-mode-btn" data-preset="stock">Stock</button>
@@ -733,7 +741,7 @@
               <div class="card-head">
                 <div>
                   <h2>Thermal Floor &amp; Ceilings</h2>
-                  <p class="muted small">Set to <code>0</code> for stock behavior, or <strong>60–95 °C</strong> (HeliosKernel default: 85 °C, 2 °C hysteresis).</p>
+                  <p class="muted small">Use <strong>Stock (0)</strong> for automatic behavior. All three rebuilt-module controls support <strong>0 or 60–110 °C</strong> and default to <strong>85 °C</strong> in the supplied kernel source.</p>
                 </div>
               </div>
 
@@ -742,15 +750,17 @@
                   <span>Thermal Floor (<code>ttj_floor_mc</code>)</span>
                   <strong id="ttjFloorReadout" class="mono text-amber">85 °C</strong>
                 </div>
-                <input type="range" id="ttjFloorSlider" min="60" max="95" step="1" value="85">
+                <input type="range" id="ttjFloorSlider" min="60" max="110" step="1" value="85" aria-label="TTJ thermal floor, 60 to 110 degrees Celsius">
+                <div class="range-labels" aria-hidden="true"><span>60 °C</span><span>110 °C</span></div>
                 <div class="stepper-row">
                   <button class="btn btn-sm btn-ghost" data-therm-preset="ttj_floor_mc:0">Stock (0)</button>
                   <button class="btn btn-sm btn-ghost" data-therm-preset="ttj_floor_mc:75000">75 °C</button>
                   <button class="btn btn-sm btn-ghost" data-therm-preset="ttj_floor_mc:85000">85 °C</button>
-                  <button class="btn btn-sm btn-ghost" data-therm-preset="ttj_floor_mc:90000">90 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="ttj_floor_mc:100000">100 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="ttj_floor_mc:110000">110 °C</button>
                   <button class="btn btn-sm btn-primary" id="btnApplyTtjFloor">Apply</button>
                 </div>
-                <p class="muted tiny" id="ttjFloorNote">Minimum target junction temperature clamping CATM CPU/GPU/APU TTJ and <code>min_ttj</code>.</p>
+                <p class="muted tiny" id="ttjFloorNote">Minimum target junction temperature clamping CATM CPU/GPU/APU TTJ and <code>min_ttj</code>. Higher limits can increase heat; monitor temperatures.</p>
               </div>
 
               <div class="control-group">
@@ -758,14 +768,17 @@
                   <span>GPU Thermal Ceiling (<code>mtk_gpufreq_mt6789</code>)</span>
                   <strong id="gpuCeilReadout" class="mono text-cyan">85 °C</strong>
                 </div>
-                <input type="range" id="gpuCeilSlider" min="60" max="95" step="1" value="85">
+                <input type="range" id="gpuCeilSlider" min="60" max="110" step="1" value="85" aria-label="GPU thermal ceiling, 60 to 110 degrees Celsius">
+                <div class="range-labels" aria-hidden="true"><span>60 °C</span><span>110 °C</span></div>
                 <div class="stepper-row">
                   <button class="btn btn-sm btn-ghost" data-therm-preset="gpu_ceiling_mc:0">Stock (0)</button>
                   <button class="btn btn-sm btn-ghost" data-therm-preset="gpu_ceiling_mc:75000">75 °C</button>
                   <button class="btn btn-sm btn-ghost" data-therm-preset="gpu_ceiling_mc:85000">85 °C</button>
-                  <button class="btn btn-sm btn-ghost" data-therm-preset="gpu_ceiling_mc:90000">90 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="gpu_ceiling_mc:100000">100 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="gpu_ceiling_mc:110000">110 °C</button>
                   <button class="btn btn-sm btn-primary" id="btnApplyGpuCeil">Apply</button>
                 </div>
+                <p class="muted tiny" id="gpuCeilNote">MediaTek GPU frequency ceiling. Higher limits can increase heat; monitor temperatures.</p>
               </div>
 
               <div class="control-group">
@@ -773,15 +786,69 @@
                   <span>CPU SSRM Ceiling (<code>cpufreq_limit</code>)</span>
                   <strong id="cpuCeilReadout" class="mono text-emerald">85 °C</strong>
                 </div>
-                <input type="range" id="cpuCeilSlider" min="60" max="95" step="1" value="85">
+                <input type="range" id="cpuCeilSlider" min="60" max="110" step="1" value="85" aria-label="CPU SSRM thermal ceiling, 60 to 110 degrees Celsius">
+                <div class="range-labels" aria-hidden="true"><span>60 °C</span><span>110 °C</span></div>
                 <div class="stepper-row">
                   <button class="btn btn-sm btn-ghost" data-therm-preset="cpu_ceiling_mc:0">Stock (0)</button>
                   <button class="btn btn-sm btn-ghost" data-therm-preset="cpu_ceiling_mc:75000">75 °C</button>
                   <button class="btn btn-sm btn-ghost" data-therm-preset="cpu_ceiling_mc:85000">85 °C</button>
-                  <button class="btn btn-sm btn-ghost" data-therm-preset="cpu_ceiling_mc:90000">90 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="cpu_ceiling_mc:100000">100 °C</button>
+                  <button class="btn btn-sm btn-ghost" data-therm-preset="cpu_ceiling_mc:110000">110 °C</button>
                   <button class="btn btn-sm btn-primary" id="btnApplyCpuCeil">Apply</button>
                 </div>
-                <p class="muted tiny" id="cpuCeilNote">Requires <code>cpufreq_limit.ko</code> (absent on stock A07 firmware).</p>
+                <p class="muted tiny" id="cpuCeilNote">Separate CPU SSRM interface; accepts 0 or 60–110 °C. Requires <code>cpufreq_limit.ko</code> (absent on stock A07 firmware). Higher limits can increase heat.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="card banner-card" id="heliozLimitsCard">
+            <div class="card-head">
+              <div>
+                <h2>Built-in Limits under Load (<code>helioz_limits</code>)</h2>
+                <p class="muted small">Separate kernel-image interface; works independently of the rebuilt thermal modules. Values are <strong>runtime only</strong>: this extension does not save or re-apply them at boot.</p>
+              </div>
+              <span id="heliozAvailability" class="pill pill-muted">Checking…</span>
+            </div>
+            <div id="heliozUnavailable" class="inline-note hidden">The built-in <code>/sys/module/helioz_limits/parameters/</code> interface is not present. The module thermal controls above are separate and may still be available.</div>
+            <div id="heliozControls">
+              <div class="inline-danger"> <strong>Heat / wear:</strong> raising TTJ can make the SoC and battery hotter and accelerate wear. The supplied kernel documentation says real-firmware behavior above 95 °C is unverified; no benchmark gain is guaranteed. The 113.5 °C hardware reset and critical power-off are not changed.</div>
+              <div class="inline-danger mt-sm"><strong>Weak battery:</strong> <code>freq_limits=N</code> ignores aggregated battery, thermal-service, power-saving, and <code>scaling_max_freq</code> maximum-frequency requests. A weak, cold, old, or nearly empty battery may shut down under load. CPU OC’s own rewrite/suspend cap still applies.</div>
+              <div class="grid-2 mt-sm">
+                <div class="control-group">
+                  <div class="control-label">
+                    <span>Firmware TTJ target (<code>ttj_mc</code>)</span>
+                    <strong id="hlTtjReadout" class="mono text-amber">0 (Stock)</strong>
+                  </div>
+                  <input type="range" id="hlTtjSlider" min="60" max="110" step="1" value="85" aria-label="Built-in firmware TTJ target, 60 to 110 degrees Celsius">
+                  <div class="range-labels" aria-hidden="true"><span>60 °C</span><span id="hlTtjMaxLabel">110 °C</span></div>
+                  <div class="stepper-row">
+                    <button class="btn btn-sm btn-ghost" data-hl-ttj="0">Stock (0)</button>
+                    <button class="btn btn-sm btn-ghost" data-hl-ttj="95000">95 °C</button>
+                    <button class="btn btn-sm btn-ghost" data-hl-ttj="105000">105 °C</button>
+                    <button class="btn btn-sm btn-ghost" data-hl-ttj="110000">110 °C</button>
+                    <button class="btn btn-sm btn-primary" id="btnApplyHlTtj">Apply TTJ</button>
+                  </div>
+                  <p class="muted tiny" id="hlTtjNote">Stock is <strong>0</strong>: restore the latest firmware-supplied targets. Nonzero values accept 60000 up to the maximum reported by the kernel (110000 mC in the supplied defconfig). <span id="hlHeatState"></span></p>
+                </div>
+                <div class="control-group">
+                  <label class="control-label" for="hlHoldBudgetSelect"><span>Hold firmware power budgets (<code>hold_budget</code>)</span></label>
+                  <select id="hlHoldBudgetSelect" class="select-input">
+                    <option value="Y" selected>Y — stock; hold budgets while TTJ is raised</option>
+                    <option value="N">N — let the heat service lower budgets</option>
+                  </select>
+                  <button class="btn btn-sm btn-ghost" data-hl-flag="hold_budget">Apply hold_budget</button>
+                  <label class="control-label" for="hlFreqLimitsSelect"><span>Honor frequency limits (<code>freq_limits</code>)</span></label>
+                  <select id="hlFreqLimitsSelect" class="select-input">
+                    <option value="Y" selected>Y — stock; honor aggregated maximum requests</option>
+                    <option value="N">N — ignore aggregated maximum requests (risk warning above)</option>
+                  </select>
+                  <button class="btn btn-sm btn-ghost" data-hl-flag="freq_limits">Apply freq_limits</button>
+                  <p class="muted tiny">Stock defaults: <code>ttj_mc=0</code>, <code>hold_budget=Y</code>, <code>freq_limits=Y</code>. Nothing here is included in boot-apply or portable tuning presets.</p>
+                </div>
+              </div>
+              <div class="control-group">
+                <div class="control-label"><span>Raw kernel status (read-only)</span><button class="btn btn-sm btn-ghost" id="btnRefreshHlStatus">Refresh status</button></div>
+                <pre id="hlStatusBox" class="code-box">Unavailable</pre>
               </div>
             </div>
           </div>
@@ -978,16 +1045,15 @@
           </div>
         </section>
 
-        <!-- ================= BOOT, VISUALS & DIAGNOSTICS TAB ================= -->
+        <!-- ================= APPEARANCE, BOOT & DIAGNOSTICS TAB ================= -->
         <section id="tab-settings" class="tab-panel">
-          <!-- NEW: Live Blur & Motion Studio -->
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Live Blur, Artwork &amp; Animation Studio</h2>
-                <p class="muted small">Tune real-time backdrop glass blur, artwork dimming, rain/ember particles, and 3D sheen animations. Stored locally in WebView.</p>
+                <h2>Appearance <span class="pill pill-muted">Optional</span></h2>
+                <p class="muted small">Effects are off by default for a simpler interface. Enable artwork, glass blur, particles, or tilt only if you want them. Stored locally in WebView.</p>
               </div>
-              <button class="btn btn-sm btn-ghost" id="btnResetVisuals">Reset Look</button>
+              <button class="btn btn-sm btn-ghost" id="btnResetVisuals">Use Simple Look</button>
             </div>
             <div class="grid-2">
               <div>
@@ -1010,20 +1076,20 @@
               </div>
               <div>
                 <div class="control-group row-between">
-                  <div><strong>Live Blur Effect</strong><p class="muted tiny">Master switch for hero/background artwork, cards, status chips, top bar, and navigation blur.</p></div>
-                  <label class="switch"><input type="checkbox" id="fxLiveBlurToggle" checked><span class="slider-switch"></span></label>
+                  <div><strong>Artwork &amp; Glass Effects</strong><p class="muted tiny">Master switch for hero artwork, cards, status chips, top bar, and navigation blur.</p></div>
+                  <label class="switch"><input type="checkbox" id="fxLiveBlurToggle"><span class="slider-switch"></span></label>
                 </div>
                 <div class="control-group row-between">
                   <div><strong>Rain &amp; Ember Particle Canvas</strong><p class="muted tiny">Animated atmosphere layered over the main hero artwork.</p></div>
-                  <label class="switch"><input type="checkbox" id="fxParticlesToggle" checked><span class="slider-switch"></span></label>
+                  <label class="switch"><input type="checkbox" id="fxParticlesToggle"><span class="slider-switch"></span></label>
                 </div>
                 <div class="control-group row-between">
                   <div><strong>Interactive 3D Tilt &amp; Glass Sheen</strong><p class="muted tiny">Pointer-follow specular highlight and subtle parallax.</p></div>
-                  <label class="switch"><input type="checkbox" id="fxTiltToggle" checked><span class="slider-switch"></span></label>
+                  <label class="switch"><input type="checkbox" id="fxTiltToggle"><span class="slider-switch"></span></label>
                 </div>
                 <div class="control-group row-between">
                   <div><strong>Ambient Artwork Behind All Tabs</strong><p class="muted tiny">Turn off for pure obsidian minimal background.</p></div>
-                  <label class="switch"><input type="checkbox" id="fxBackdropToggle" checked><span class="slider-switch"></span></label>
+                  <label class="switch"><input type="checkbox" id="fxBackdropToggle"><span class="slider-switch"></span></label>
                 </div>
               </div>
             </div>

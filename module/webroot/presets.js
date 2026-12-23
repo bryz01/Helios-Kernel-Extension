@@ -38,8 +38,8 @@
   }
   FIELDS.push({
     key: 'ttjFloorC', label: 'TTJ thermal floor', unit: '°C', group: 'thermal',
-    min: 0, nonzeroMin: 60, max: 95, step: 1, integer: true,
-    help: '0 = stock behavior; otherwise 60–95 °C. Verify CPU/GPU temperatures after applying.'
+    min: 0, nonzeroMin: 60, max: 110, step: 1, integer: true,
+    help: '0 = stock behavior; otherwise 60–110 °C. Verify CPU/GPU temperatures after applying.'
   });
 
   const FIELD_MAP = {};

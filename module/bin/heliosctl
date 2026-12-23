@@ -19,6 +19,7 @@ GPU_PROC_DIR="${SYS_ROOT}/proc/gpufreqv2"
 GPU_SYS_CLOCK="${SYS_ROOT}/sys/kernel/gpu/gpu_clock"
 EEM_DIR="${SYS_ROOT}/proc/eem"
 CPULIMIT_DIR="${SYS_ROOT}/sys/module/cpufreq_limit/parameters"
+HELIOZ_LIMITS_DIR="${SYS_ROOT}/sys/module/helioz_limits/parameters"
 THERM_MOD_DIR="${SYS_ROOT}/sys/module/thermal_interface/parameters"
 THERM_SYS_DIR="${SYS_ROOT}/sys/kernel/thermal"
 THERM_ZONE_DIR="${SYS_ROOT}/sys/class/thermal"
@@ -501,8 +502,19 @@ decode_kernel_err() {
         *"Operation not supported"*|*"EOPNOTSUPP"*|*"-95"*)
             printf 'GPU clock is managed by GPUEB firmware; runtime tuning unsupported (-EOPNOTSUPP).'
             ;;
+        *"No such device"*|*"ENODEV"*|*"-19"*)
+            if [ "$_ctx" = "helioz_limits" ]; then
+                printf 'Firmware heat control is unavailable (-ENODEV). Nonzero TTJ changes require a supported firmware heat interface; freq_limits and hold_budget may still be writable.'
+            else
+                printf 'Required kernel device is unavailable (-ENODEV).'
+            fi
+            ;;
         *"Invalid argument"*|*"EINVAL"*|*"-22"*)
-            printf 'Kernel rejected the value as invalid (-EINVAL). Check accepted range.'
+            if [ "$_ctx" = "helioz_limits" ]; then
+                printf 'Kernel rejected the helioz_limits value (-EINVAL). Check its accepted range and read raw status.'
+            else
+                printf 'Kernel rejected the value as invalid (-EINVAL). Check accepted range.'
+            fi
             ;;
         *)
             if [ -n "$_raw" ]; then
@@ -789,6 +801,55 @@ emit_thermal_json() {
     jkva state "$_d_state"; _J="${_J}},\"zones\":${_zones_json}}"
 }
 
+emit_helioz_limits_json() {
+    _HLE_SCOPE="${1:-full}"
+    _HLE_AVAIL="false"
+    _HLE_TTJ_AVAIL="false"; _HLE_TTJ=""
+    _HLE_HOLD_AVAIL="false"; _HLE_HOLD=""
+    _HLE_FREQ_AVAIL="false"; _HLE_FREQ=""
+    _HLE_STATUS_AVAIL="false"; _HLE_RAW=""
+    _HLE_MAX=""; _HLE_HEAT="unknown"
+
+    if [ -r "$HELIOZ_LIMITS_DIR/ttj_mc" ]; then
+        _HLE_TTJ_AVAIL="true"
+        read_one_into _HLE_TTJ "$HELIOZ_LIMITS_DIR/ttj_mc" || true
+    fi
+    if [ -r "$HELIOZ_LIMITS_DIR/hold_budget" ]; then
+        _HLE_HOLD_AVAIL="true"
+        read_one_into _HLE_HOLD "$HELIOZ_LIMITS_DIR/hold_budget" || true
+    fi
+    if [ -r "$HELIOZ_LIMITS_DIR/freq_limits" ]; then
+        _HLE_FREQ_AVAIL="true"
+        read_one_into _HLE_FREQ "$HELIOZ_LIMITS_DIR/freq_limits" || true
+    fi
+    if [ -r "$HELIOZ_LIMITS_DIR/status" ]; then
+        _HLE_STATUS_AVAIL="true"
+        case "$_HLE_SCOPE" in
+            overview|thermal|full)
+                read_raw_into _HLE_RAW "$HELIOZ_LIMITS_DIR/status" || true
+                _HLE_MAX="$(printf '%s\n' "$_HLE_RAW" | sed -n 's/.*ttj_mc takes 60000 to \([0-9][0-9]*\) mC.*/\1/p' | head -n 1)"
+                if ! is_uint "$_HLE_MAX" || [ "$_HLE_MAX" -lt 60000 ] || [ "$_HLE_MAX" -gt 110000 ]; then _HLE_MAX=""; fi
+                case "$_HLE_RAW" in
+                    *"heat control of the firmware was not found"*) _HLE_HEAT="unavailable" ;;
+                    *"heat:"*) _HLE_HEAT="available" ;;
+                esac
+                ;;
+        esac
+    fi
+    if [ "$_HLE_TTJ_AVAIL" = "true" ] || [ "$_HLE_HOLD_AVAIL" = "true" ] || \
+       [ "$_HLE_FREQ_AVAIL" = "true" ] || [ "$_HLE_STATUS_AVAIL" = "true" ]; then
+        _HLE_AVAIL="true"
+    fi
+
+    _J="${_J}{\"available\":${_HLE_AVAIL},\"ttj_available\":${_HLE_TTJ_AVAIL},"
+    jkva ttj_mc "$_HLE_TTJ"; _J="${_J},\"ttj_min_mc\":60000,"
+    jkva ttj_max_mc "$_HLE_MAX"; _J="${_J},"
+    jkva heat_state "$_HLE_HEAT"; _J="${_J},\"hold_budget_available\":${_HLE_HOLD_AVAIL},"
+    jkva hold_budget "$_HLE_HOLD"; _J="${_J},\"freq_limits_available\":${_HLE_FREQ_AVAIL},"
+    jkva freq_limits "$_HLE_FREQ"; _J="${_J},\"status_available\":${_HLE_STATUS_AVAIL},"
+    jkva status_raw "$_HLE_RAW"; _J="${_J}}"
+}
+
 emit_network_json() {
     read_one_into _cc "$NET_IPV4_DIR/tcp_congestion_control" || true
     read_one_into _avail_cc "$NET_IPV4_DIR/tcp_available_congestion_control" || true
@@ -1062,6 +1123,15 @@ build_status_json() {
     esac
     now_cs; _t_therm=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
     case "$_scope" in
+        overview|thermal|full)
+            _J="${_J},\"helioz_limits\":"
+            emit_helioz_limits_json "$_scope"
+            ;;
+        *)
+            _J="${_J},\"helioz_limits\":null"
+            ;;
+    esac
+    case "$_scope" in
         overview|full)
             _J="${_J},\"battery\":"
             emit_battery_json
@@ -1270,10 +1340,116 @@ cmd_set_gpu() {
 
 validate_thermal_mc() {
     _v="$1"
+    # All three rebuilt-module thermal controls accept 110 C in the supplied
+    # kernel source. Built-in helioz_limits passes its own reported maximum.
+    _VTM_MAX="${2:-110000}"
     is_uint "$_v" || return 1
     if [ "$_v" -eq 0 ]; then return 0; fi
-    if [ "$_v" -ge 60000 ] && [ "$_v" -le 95000 ]; then return 0; fi
+    if [ "$_v" -ge 60000 ] && [ "$_v" -le "$_VTM_MAX" ]; then return 0; fi
     return 1
+}
+
+helioz_limits_ttj_max() {
+    # 110000 is the source/Kconfig ceiling. Newer kernels also report the
+    # effective ceiling in status; it may be lower after critical-trip clamping.
+    _HLM_MAX="110000"
+    if [ -r "$HELIOZ_LIMITS_DIR/status" ]; then
+        _HLM_RAW="$(read_raw "$HELIOZ_LIMITS_DIR/status" 2>/dev/null || true)"
+        _HLM_PARSED="$(printf '%s\n' "$_HLM_RAW" | sed -n 's/.*ttj_mc takes 60000 to \([0-9][0-9]*\) mC.*/\1/p' | head -n 1)"
+        if is_uint "$_HLM_PARSED" && [ "$_HLM_PARSED" -ge 60000 ] && [ "$_HLM_PARSED" -le 110000 ]; then
+            _HLM_MAX="$_HLM_PARSED"
+        fi
+    fi
+    printf '%s' "$_HLM_MAX"
+}
+
+cmd_helioz_limits_status() {
+    if [ ! -r "$HELIOZ_LIMITS_DIR/status" ]; then
+        write_json_result false "helioz_limits.status" "" "" 127 "Read-only status node is unavailable: $HELIOZ_LIMITS_DIR/status"
+        return 1
+    fi
+    _HLS_RAW="$(read_raw "$HELIOZ_LIMITS_DIR/status" 2>/dev/null)" || {
+        write_json_result false "helioz_limits.status" "" "" 13 "Could not read $HELIOZ_LIMITS_DIR/status"
+        return 1
+    }
+    _J='{"ok":true,"target":"helioz_limits.status","read_only":true,'
+    jkva status "$_HLS_RAW"
+    _J="${_J}}"
+    out_line "$_J"
+}
+
+cmd_set_helioz_limits() {
+    if [ "$#" -ne 2 ]; then
+        write_json_result false "helioz_limits" "${1:-}" "" 22 "Expected: set-helioz-limits ttj_mc|hold_budget|freq_limits VALUE. Use helioz-limits-status for raw status."
+        return 1
+    fi
+    _HLP_PARAM="$1"
+    _HLP_VAL="$2"
+    case "$_HLP_PARAM" in
+        ttj_mc)
+            _HLP_MAX="$(helioz_limits_ttj_max)"
+            if ! validate_thermal_mc "$_HLP_VAL" "$_HLP_MAX"; then
+                write_json_result false "helioz_limits.ttj_mc" "$_HLP_VAL" "" 22 "Must be 0 (restore firmware targets) or 60000..${_HLP_MAX} mC. Higher values increase heat and accelerated-wear risk."
+                return 1
+            fi
+            ;;
+        hold_budget|freq_limits)
+            case "$_HLP_VAL" in
+                Y|y|1|true) _HLP_VAL="Y" ;;
+                N|n|0|false) _HLP_VAL="N" ;;
+                *) write_json_result false "helioz_limits.$_HLP_PARAM" "$_HLP_VAL" "" 22 "Expected Y or N."; return 1 ;;
+            esac
+            ;;
+        status)
+            write_json_result false "helioz_limits.status" "$_HLP_VAL" "" 13 "status is read-only. Use helioz-limits-status to read it."
+            return 1
+            ;;
+        *)
+            write_json_result false "helioz_limits.$_HLP_PARAM" "$_HLP_VAL" "" 22 "Unknown helioz_limits parameter (ttj_mc|hold_budget|freq_limits|status)."
+            return 1
+            ;;
+    esac
+
+    _HLP_PATH="$HELIOZ_LIMITS_DIR/$_HLP_PARAM"
+    if [ ! -e "$_HLP_PATH" ]; then
+        write_json_result false "helioz_limits.$_HLP_PARAM" "$_HLP_VAL" "" 127 "Built-in helioz_limits parameter is unavailable: $_HLP_PATH"
+        return 1
+    fi
+    if [ ! -w "$_HLP_PATH" ]; then
+        write_json_result false "helioz_limits.$_HLP_PARAM" "$_HLP_VAL" "" 13 "Parameter is not writable: $_HLP_PATH"
+        return 1
+    fi
+    if write_node "$_HLP_PATH" "$_HLP_VAL"; then
+        if ! _HLP_APPLIED="$(read_one "$_HLP_PATH" 2>/dev/null)"; then
+            write_json_result false "helioz_limits.$_HLP_PARAM" "$_HLP_VAL" "" 1 "Kernel write succeeded but readback failed; verify the node and raw helioz_limits status before retrying."
+            return 1
+        fi
+        if [ "$_HLP_APPLIED" != "$_HLP_VAL" ]; then
+            write_json_result false "helioz_limits.$_HLP_PARAM" "$_HLP_VAL" "$_HLP_APPLIED" 1 "Kernel readback differs from the requested value; verify helioz_limits status."
+            return 1
+        fi
+        _HLP_NOTICE="Runtime only; not saved or re-applied at boot."
+        _HLP_TTJ="$(read_one "$HELIOZ_LIMITS_DIR/ttj_mc" 2>/dev/null || printf '0')"
+        _HLP_FREQ="$(read_one "$HELIOZ_LIMITS_DIR/freq_limits" 2>/dev/null || printf 'Y')"
+        if is_uint "$_HLP_TTJ" && [ "$_HLP_TTJ" -gt 0 ]; then
+            _HLP_NOTICE="${_HLP_NOTICE} Higher TTJ limits increase heat and accelerated-wear risk; real-firmware response above 95 °C is unverified."
+        fi
+        if [ "$_HLP_FREQ" = "N" ]; then
+            _HLP_NOTICE="${_HLP_NOTICE} Aggregated cpufreq maximum requests are ignored (CPU OC's own cap remains); a weak, cold, old, or nearly empty battery may shut down under load."
+        fi
+        if [ "$_HLP_PARAM" = "hold_budget" ] && [ "$_HLP_VAL" = "N" ]; then
+            _HLP_NOTICE="${_HLP_NOTICE} Firmware may lower power budgets and frequency while TTJ is raised."
+        fi
+        if [ "$_HLP_PARAM" = "ttj_mc" ] && [ "$_HLP_VAL" = "0" ]; then
+            _HLP_NOTICE="${_HLP_NOTICE} Latest firmware-supplied targets were restored."
+        fi
+        write_json_result true "helioz_limits.$_HLP_PARAM" "$_HLP_VAL" "$_HLP_APPLIED" 0 "$_HLP_NOTICE"
+        return 0
+    else
+        _HLP_RC=$?
+        write_json_result false "helioz_limits.$_HLP_PARAM" "$_HLP_VAL" "$(read_one "$_HLP_PATH" 2>/dev/null || true)" "$_HLP_RC" "$(decode_kernel_err helioz_limits "$LAST_ERR")"
+        return 1
+    fi
 }
 
 cmd_set_thermal() {
@@ -1281,17 +1457,17 @@ cmd_set_thermal() {
     _val="$2"
     case "$_param" in
         ttj_floor_mc)
-            validate_thermal_mc "$_val" || { write_json_result false "thermal.ttj_floor_mc" "$_val" "" 22 "Must be 0 (stock) or 60000..95000 mC."; return 1; }
+            validate_thermal_mc "$_val" 110000 || { write_json_result false "thermal.ttj_floor_mc" "$_val" "" 22 "Must be 0 (stock) or 60000..110000 mC."; return 1; }
             _path="$THERM_MOD_DIR/ttj_floor_mc"
             _ckey="ttj_floor_mc"
             ;;
         gpu_ceiling_mc)
-            validate_thermal_mc "$_val" || { write_json_result false "thermal.gpu_ceiling_mc" "$_val" "" 22 "Must be 0 (stock) or 60000..95000 mC."; return 1; }
+            validate_thermal_mc "$_val" 110000 || { write_json_result false "thermal.gpu_ceiling_mc" "$_val" "" 22 "Must be 0 (stock) or 60000..110000 mC."; return 1; }
             _path="$GPU_DIR/thermal_ceiling_mc"
             _ckey="gpu_thermal_ceiling_mc"
             ;;
         cpu_ceiling_mc)
-            validate_thermal_mc "$_val" || { write_json_result false "thermal.cpu_ceiling_mc" "$_val" "" 22 "Must be 0 (stock) or 60000..95000 mC."; return 1; }
+            validate_thermal_mc "$_val" 110000 || { write_json_result false "thermal.cpu_ceiling_mc" "$_val" "" 22 "Must be 0 (stock) or 60000..110000 mC."; return 1; }
             _path="$CPULIMIT_DIR/thermal_ceiling_mc"
             _ckey="cpu_thermal_ceiling_mc"
             ;;
@@ -1619,6 +1795,11 @@ Kernel: ${_kern}
 Model: $(read_prop ro.product.model) ($(read_prop ro.product.device))
 TCP/QDisc: $(read_one "$NET_IPV4_DIR/tcp_congestion_control" 2>/dev/null || printf 'N/A') / $(read_one "$NET_CORE_DIR/default_qdisc" 2>/dev/null || printf 'N/A')
 Thermal floor/ceil: ttj=$(read_one "$THERM_MOD_DIR/ttj_floor_mc" 2>/dev/null || printf 'N/A') gpu=$(read_one "$GPU_DIR/thermal_ceiling_mc" 2>/dev/null || printf 'N/A') cpu=$(read_one "$CPULIMIT_DIR/thermal_ceiling_mc" 2>/dev/null || printf 'N/A')
+--- helioz_limits (runtime only; not boot-applied) ---
+ttj_mc: $(read_one "$HELIOZ_LIMITS_DIR/ttj_mc" 2>/dev/null || printf 'N/A')
+hold_budget: $(read_one "$HELIOZ_LIMITS_DIR/hold_budget" 2>/dev/null || printf 'N/A')
+freq_limits: $(read_one "$HELIOZ_LIMITS_DIR/freq_limits" 2>/dev/null || printf 'N/A')
+status: $(read_raw "$HELIOZ_LIMITS_DIR/status" 2>/dev/null || printf 'N/A')
 --- /sys/kernel/thermal/{cpu_info,is_cpu_limit,ttj} ---
 cpu_info: $(read_one "$THERM_SYS_DIR/cpu_info" 2>/dev/null || printf 'N/A')
 is_cpu_limit: $(read_one "$THERM_SYS_DIR/is_cpu_limit" 2>/dev/null || printf 'N/A')
@@ -1711,6 +1892,18 @@ cmd_reset_all_stock() {
     [ -w "$THERM_MOD_DIR/ttj_floor_mc" ] && printf '0\n' > "$THERM_MOD_DIR/ttj_floor_mc" 2>/dev/null || true
     [ -w "$GPU_DIR/thermal_ceiling_mc" ] && printf '0\n' > "$GPU_DIR/thermal_ceiling_mc" 2>/dev/null || true
     [ -w "$CPULIMIT_DIR/thermal_ceiling_mc" ] && printf '0\n' > "$CPULIMIT_DIR/thermal_ceiling_mc" 2>/dev/null || true
+    # Built-in helioz_limits values are runtime-only and are never boot-applied.
+    # Explicit Stock reset restores their defaults and reports actual failures.
+    _HL_RESET_FAILED=0
+    if [ -e "$HELIOZ_LIMITS_DIR/ttj_mc" ]; then
+        if [ ! -w "$HELIOZ_LIMITS_DIR/ttj_mc" ] || ! printf '0\n' > "$HELIOZ_LIMITS_DIR/ttj_mc" 2>/dev/null; then _HL_RESET_FAILED=1; fi
+    fi
+    if [ -e "$HELIOZ_LIMITS_DIR/hold_budget" ]; then
+        if [ ! -w "$HELIOZ_LIMITS_DIR/hold_budget" ] || ! printf 'Y\n' > "$HELIOZ_LIMITS_DIR/hold_budget" 2>/dev/null; then _HL_RESET_FAILED=1; fi
+    fi
+    if [ -e "$HELIOZ_LIMITS_DIR/freq_limits" ]; then
+        if [ ! -w "$HELIOZ_LIMITS_DIR/freq_limits" ] || ! printf 'Y\n' > "$HELIOZ_LIMITS_DIR/freq_limits" 2>/dev/null; then _HL_RESET_FAILED=1; fi
+    fi
     cfg_set apply_oc_on_boot 0
     cfg_set thermal_maintain_enabled 0
     cfg_set cpu_little_khz 0; cfg_set cpu_big_khz 0; cfg_set cpu_little_uv 0; cfg_set cpu_big_uv 0; cfg_set cpu_oc_check Y
@@ -1720,7 +1913,11 @@ cmd_reset_all_stock() {
     done
     cfg_set gpu_volt_steps 0; cfg_set gpu_oc_khz 0; cfg_set gpu_oc_uv 0
     cfg_set ttj_floor_mc 0; cfg_set gpu_thermal_ceiling_mc 0; cfg_set cpu_thermal_ceiling_mc 0
-    write_json_result true "reset_all_stock" "stock" "stock" 0 "All CPU/GPU/EEM/thermal nodes reset to stock (0)."
+    if [ "$_HL_RESET_FAILED" -ne 0 ]; then
+        write_json_result false "reset_all_stock.helioz_limits" "0/Y/Y" "" 1 "Some existing helioz_limits nodes could not be restored to ttj_mc=0, hold_budget=Y, freq_limits=Y; verify every node and raw status."
+        return 1
+    fi
+    write_json_result true "reset_all_stock" "stock" "stock" 0 "CPU/GPU/EEM/module thermal nodes reset to 0; existing helioz_limits nodes reset to ttj_mc=0, hold_budget=Y, freq_limits=Y."
 }
 
 # --- Thermal maintain daemon ---
@@ -1772,7 +1969,7 @@ thermal_maintain_tick() {
             log_daemon "Safety cutoff cleared: soc_max=${_soc}mC cooled below $(( _cut - 2000 ))mC; restoring configured thermal limits"
         fi
         # Re-apply drifted settings
-        if validate_thermal_mc "$_tf" && [ -w "$THERM_MOD_DIR/ttj_floor_mc" ]; then
+        if validate_thermal_mc "$_tf" 110000 && [ -w "$THERM_MOD_DIR/ttj_floor_mc" ]; then
             _cur="$(read_one "$THERM_MOD_DIR/ttj_floor_mc" 2>/dev/null || true)"
             if [ "$_cur" != "$_tf" ]; then
                 printf '%s\n' "$_tf" > "$THERM_MOD_DIR/ttj_floor_mc" 2>/dev/null || true
@@ -1780,7 +1977,7 @@ thermal_maintain_tick() {
                 log_daemon "Re-applied ttj_floor_mc: ${_cur} -> ${_tf}"
             fi
         fi
-        if validate_thermal_mc "$_gc" && [ -w "$GPU_DIR/thermal_ceiling_mc" ]; then
+        if validate_thermal_mc "$_gc" 110000 && [ -w "$GPU_DIR/thermal_ceiling_mc" ]; then
             _cur="$(read_one "$GPU_DIR/thermal_ceiling_mc" 2>/dev/null || true)"
             if [ "$_cur" != "$_gc" ]; then
                 printf '%s\n' "$_gc" > "$GPU_DIR/thermal_ceiling_mc" 2>/dev/null || true
@@ -1788,7 +1985,7 @@ thermal_maintain_tick() {
                 log_daemon "Re-applied gpu thermal_ceiling_mc: ${_cur} -> ${_gc}"
             fi
         fi
-        if validate_thermal_mc "$_cc" && [ -w "$CPULIMIT_DIR/thermal_ceiling_mc" ]; then
+        if validate_thermal_mc "$_cc" 110000 && [ -w "$CPULIMIT_DIR/thermal_ceiling_mc" ]; then
             _cur="$(read_one "$CPULIMIT_DIR/thermal_ceiling_mc" 2>/dev/null || true)"
             if [ "$_cur" != "$_cc" ]; then
                 printf '%s\n' "$_cc" > "$CPULIMIT_DIR/thermal_ceiling_mc" 2>/dev/null || true
@@ -2053,6 +2250,15 @@ cmd_summary() {
     printf 'EEM (/proc)  : %s\n' "$( [ -d "$EEM_DIR" ] && printf 'Available' || printf 'Missing (cpuhvfs.ko not loaded)' )"
     printf 'TTJ Floor    : %s mC\n' "$_tf"
     printf 'GPU Ceiling  : %s mC\n' "$_gc"
+    printf 'CPU Ceiling  : %s mC\n' "$(read_one "$CPULIMIT_DIR/thermal_ceiling_mc" 2>/dev/null || printf 'N/A')"
+    if [ -d "$HELIOZ_LIMITS_DIR" ]; then
+        printf 'Helioz Limits: ttj=%s mC hold_budget=%s freq_limits=%s (runtime only)\n' \
+            "$(read_one "$HELIOZ_LIMITS_DIR/ttj_mc" 2>/dev/null || printf 'N/A')" \
+            "$(read_one "$HELIOZ_LIMITS_DIR/hold_budget" 2>/dev/null || printf 'N/A')" \
+            "$(read_one "$HELIOZ_LIMITS_DIR/freq_limits" 2>/dev/null || printf 'N/A')"
+    else
+        printf 'Helioz Limits: unavailable (built-in kernel interface not present)\n'
+    fi
     printf 'TCP / QDisc  : %s / %s\n' "$_cc" "$_qd"
     printf 'Therm Daemon : %s\n' "$(daemon_running && printf 'Running' || printf 'Stopped')"
     printf 'Boot Guard   : %s / 2\n' "$(read_one "$BOOT_GUARD_FILE" 2>/dev/null || printf '0')"
@@ -2166,8 +2372,8 @@ validate_tuning_value() {
             [ "$_TVV_VAL" -eq 0 ] || [ "$_TVV_VAL" -ge 550000 ] || return 1
             ;;
         ttj_floor_mc)
-            _TUNE_EXPECT="0 or 60000..95000 mC"
-            validate_thermal_mc "$_TVV_VAL" || return 1
+            _TUNE_EXPECT="0 or 60000..110000 mC"
+            validate_thermal_mc "$_TVV_VAL" 110000 || return 1
             ;;
         *) return 1 ;;
     esac
@@ -2458,6 +2664,8 @@ dispatch_cmd() {
         set-eem)            cmd_set_eem "$@" ;;
         set-gpu)            cmd_set_gpu "$@" ;;
         set-thermal)        cmd_set_thermal "$@" ;;
+        set-helioz-limits)  cmd_set_helioz_limits "$@" ;;
+        helioz-limits-status) cmd_helioz_limits_status ;;
         set-net)            cmd_set_net "$@" ;;
         set-vm)             cmd_set_vm "$@" ;;
         set-vm-all)         cmd_set_vm_all "$@" ;;

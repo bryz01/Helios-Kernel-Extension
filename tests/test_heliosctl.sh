@@ -64,6 +64,7 @@ mkdir -p \
     "$MOCK/sys/module/helioz_cpu_oc/parameters" \
     "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters" \
     "$MOCK/sys/module/cpufreq_limit/parameters" \
+    "$MOCK/sys/module/helioz_limits/parameters" \
     "$MOCK/sys/module/thermal_interface/parameters" \
     "$MOCK/sys/kernel/thermal" \
     "$MOCK/sys/kernel/gpu" \
@@ -153,6 +154,23 @@ printf '1100\n' > "$MOCK/sys/kernel/gpu/gpu_clock"
 # Thermal
 printf '85000\n' > "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc"
 printf '85000\n' > "$MOCK/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc"
+
+# Built-in kernel-image helioz_limits (stock defaults from the supplied defconfig).
+printf '0\n' > "$MOCK/sys/module/helioz_limits/parameters/ttj_mc"
+printf 'Y\n' > "$MOCK/sys/module/helioz_limits/parameters/hold_budget"
+printf 'Y\n' > "$MOCK/sys/module/helioz_limits/parameters/freq_limits"
+cat > "$MOCK/sys/module/helioz_limits/parameters/status" <<'EOF'
+heat: the firmware gets a target of 110000 mC or more (ttj_mc)
+  target of the firmware in mC, cpu/gpu/apu: 110000 110000 110000; before the heat service started: 95000 95000 95000
+  power budget, cpu/gpu/apu: unset unset unset; before the heat service started: unset unset unset
+  trip point 0 of gpu2: 110000 mC, was 85000 mC
+  hottest sensor now, in mC: little 91000 big 93000 gpu 90000; highest since ttj_mc was set: 93000
+frequency limits: honored (freq_limits is Y)
+  cpu 0-5: nobody asks for less than 2000000 kHz
+  cpu 6-7: 900000 kHz at most is asked for, cpufreq goes up to 2200000 kHz
+ttj_mc takes 60000 to 110000 mC. Not touched: the hardware reset at 113500 mC, the power-off of the kernel at 113500 mC
+EOF
+chmod 0444 "$MOCK/sys/module/helioz_limits/parameters/status"
 printf '85000, 85000, 85000\n' > "$MOCK/sys/kernel/thermal/ttj"
 printf '95000, 95000, 95000\n' > "$MOCK/sys/kernel/thermal/max_ttj"
 printf '85000\n' > "$MOCK/sys/kernel/thermal/min_ttj"
@@ -228,6 +246,11 @@ if printf '%s' "$STATUS_JSON" | python3 -c "import json,sys; d=json.load(sys.std
 else
     fail "status field verification failed"
 fi
+if printf '%s' "$STATUS_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); h=d['helioz_limits']; assert h['available'] is True and h['ttj_mc']=='0' and h['hold_budget']=='Y' and h['freq_limits']=='Y' and h['ttj_max_mc']=='110000' and h['heat_state']=='available' and h['status_available'] is True and 'hardware reset at 113500 mC' in h['status_raw']" 2>/dev/null; then
+    ok "status exposes stock helioz_limits defaults, dynamic range and raw read-only report"
+else
+    fail "helioz_limits status telemetry missing or incorrect"
+fi
 
 echo "== 4. CPU OC / Voltage writes & bounds =="
 assert_json_ok "cpu little_khz 2400000" "$(run_ctl set-cpu-oc little_khz 2400000)" "True"
@@ -264,6 +287,45 @@ assert_json_ok "ttj_floor_mc 88000" "$(run_ctl set-thermal ttj_floor_mc 88000)" 
 assert_json_ok "ttj_floor_mc 55000 rejected" "$(run_ctl set-thermal ttj_floor_mc 55000 || true)" "False"
 assert_json_ok "gpu_ceiling_mc 90000" "$(run_ctl set-thermal gpu_ceiling_mc 90000)" "True"
 assert_json_ok "cpu_ceiling_mc 0 (stock)" "$(run_ctl set-thermal cpu_ceiling_mc 0)" "True"
+
+TTJ_MAX_JSON="$(run_ctl set-thermal ttj_floor_mc 110000)"
+assert_json_ok "ttj_floor_mc accepts 110000 boundary" "$TTJ_MAX_JSON" "True"
+assert_file_eq "ttj_floor_mc 110000 reaches thermal_interface node" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "110000"
+TTJ_OVER_JSON="$(run_ctl set-thermal ttj_floor_mc 110001 || true)"
+assert_json_ok "ttj_floor_mc rejects 110001" "$TTJ_OVER_JSON" "False"
+if printf '%s' "$TTJ_OVER_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['code']==22 and '60000..110000' in d['message']" 2>/dev/null; then
+    ok "ttj_floor_mc rejection documents the 110000 maximum"
+else
+    fail "ttj_floor_mc rejection has wrong error: $TTJ_OVER_JSON"
+fi
+assert_file_eq "rejected ttj_floor_mc leaves prior value unchanged" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "110000"
+GPU_MAX_JSON="$(run_ctl set-thermal gpu_ceiling_mc 110000)"
+assert_json_ok "gpu_ceiling_mc accepts 110000 boundary" "$GPU_MAX_JSON" "True"
+assert_file_eq "gpu_ceiling_mc 110000 reaches mtk_gpufreq node" "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters/thermal_ceiling_mc" "110000"
+GPU_OVER_JSON="$(run_ctl set-thermal gpu_ceiling_mc 110001 || true)"
+assert_json_ok "gpu_ceiling_mc rejects 110001" "$GPU_OVER_JSON" "False"
+if printf '%s' "$GPU_OVER_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['code']==22 and '60000..110000' in d['message']" 2>/dev/null; then
+    ok "gpu_ceiling_mc rejection documents the 110000 maximum"
+else
+    fail "gpu_ceiling_mc rejection has wrong error: $GPU_OVER_JSON"
+fi
+CPU_MAX_JSON="$(run_ctl set-thermal cpu_ceiling_mc 110000)"
+assert_json_ok "CPU SSRM ceiling accepts the source-backed 110000 boundary" "$CPU_MAX_JSON" "True"
+assert_file_eq "CPU SSRM 110000 reaches cpufreq_limit node" "$MOCK/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc" "110000"
+CPU_OVER_JSON="$(run_ctl set-thermal cpu_ceiling_mc 110001 || true)"
+assert_json_ok "CPU SSRM ceiling rejects 110001" "$CPU_OVER_JSON" "False"
+if printf '%s' "$CPU_OVER_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['code']==22 and '60000..110000' in d['message']" 2>/dev/null; then
+    ok "CPU SSRM rejection documents the aligned 110000 maximum"
+else
+    fail "CPU SSRM rejection has wrong error: $CPU_OVER_JSON"
+fi
+assert_json_ok "CPU SSRM ceiling rejects below 60000" "$(run_ctl set-thermal cpu_ceiling_mc 59000 || true)" "False"
+assert_file_eq "rejected CPU SSRM writes leave 110000 unchanged" "$MOCK/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc" "110000"
+# Restore the values used by the original drift/hysteresis assertions.
+run_ctl set-thermal ttj_floor_mc 88000 >/dev/null
+run_ctl set-thermal gpu_ceiling_mc 90000 >/dev/null
+run_ctl set-thermal cpu_ceiling_mc 0 >/dev/null
+
 # Drift re-apply
 printf '72000\n' > "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc"
 run_ctl daemon-tick >/dev/null
@@ -279,6 +341,144 @@ assert_file_eq "hysteresis holds cutoff at 94 C" "$MOCK/sys/module/thermal_inter
 printf '92500\n' > "$MOCK/sys/class/thermal/thermal_zone0/temp"
 run_ctl daemon-tick >/dev/null
 assert_file_eq "cutoff clears <= 93 C & restores 88000" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "88000"
+run_ctl set-thermal ttj_floor_mc 110000 >/dev/null
+printf '72000\n' > "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc"
+run_ctl daemon-tick >/dev/null
+assert_file_eq "daemon re-applies valid 110000 TTJ floor" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "110000"
+run_ctl set-thermal ttj_floor_mc 88000 >/dev/null
+sed -i 's/^cpu_thermal_ceiling_mc=.*/cpu_thermal_ceiling_mc=110000/' "$MOCK/data/adb/helios_ext/config.conf"
+printf '85000\n' > "$MOCK/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc"
+run_ctl daemon-tick >/dev/null
+assert_file_eq "daemon re-applies valid 110000 CPU SSRM ceiling" "$MOCK/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc" "110000"
+sed -i 's/^cpu_thermal_ceiling_mc=.*/cpu_thermal_ceiling_mc=110001/' "$MOCK/data/adb/helios_ext/config.conf"
+printf '85000\n' > "$MOCK/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc"
+run_ctl daemon-tick >/dev/null
+assert_file_eq "daemon rejects out-of-range 110001 CPU SSRM ceiling" "$MOCK/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc" "85000"
+run_ctl set-thermal cpu_ceiling_mc 0 >/dev/null
+
+echo "== 7b. Built-in helioz_limits runtime interface =="
+HL_DIR="$MOCK/sys/module/helioz_limits/parameters"
+HL_RAW_JSON="$(run_ctl helioz-limits-status)"
+assert_json_ok "helioz-limits-status reads raw status" "$HL_RAW_JSON" "True"
+if printf '%s' "$HL_RAW_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['read_only'] is True and d['status'].startswith('heat:') and 'ttj_mc takes 60000 to 110000 mC' in d['status']" 2>/dev/null; then
+    ok "raw status is complete and explicitly read-only"
+else
+    fail "raw helioz_limits status payload incorrect: $HL_RAW_JSON"
+fi
+HL_STATUS_WRITE="$(run_ctl set-helioz-limits status 0 || true)"
+assert_json_ok "status cannot be written through setter" "$HL_STATUS_WRITE" "False"
+if printf '%s' "$HL_STATUS_WRITE" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['code']==13 and 'read-only' in d['message']" 2>/dev/null; then
+    ok "read-only status rejection uses permission error"
+else
+    fail "read-only status rejection incorrect: $HL_STATUS_WRITE"
+fi
+
+HL_TTJ_JSON="$(run_ctl set-helioz-limits ttj_mc 105000)"
+assert_json_ok "helioz ttj_mc accepts 105000" "$HL_TTJ_JSON" "True"
+assert_file_eq "helioz ttj_mc reaches its own node" "$HL_DIR/ttj_mc" "105000"
+if printf '%s' "$HL_TTJ_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); m=d['message']; assert d['applied']=='105000' and 'Runtime only' in m and 'not saved or re-applied at boot' in m and 'accelerated-wear' in m and 'above 95 °C is unverified' in m" 2>/dev/null; then
+    ok "TTJ success returns runtime, heat, wear and hardware-verification warnings"
+else
+    fail "TTJ warning payload incorrect: $HL_TTJ_JSON"
+fi
+assert_json_ok "helioz ttj_mc rejects 59000" "$(run_ctl set-helioz-limits ttj_mc 59000 || true)" "False"
+assert_json_ok "helioz ttj_mc rejects 110001" "$(run_ctl set-helioz-limits ttj_mc 110001 || true)" "False"
+assert_file_eq "rejected TTJ values leave prior value unchanged" "$HL_DIR/ttj_mc" "105000"
+assert_json_ok "helioz hold_budget accepts N" "$(run_ctl set-helioz-limits hold_budget N)" "True"
+assert_file_eq "hold_budget N reaches independent node" "$HL_DIR/hold_budget" "N"
+assert_json_ok "helioz hold_budget rejects invalid boolean" "$(run_ctl set-helioz-limits hold_budget maybe || true)" "False"
+assert_file_eq "invalid hold_budget leaves N unchanged" "$HL_DIR/hold_budget" "N"
+HL_FREQ_JSON="$(run_ctl set-helioz-limits freq_limits N)"
+assert_json_ok "helioz freq_limits accepts N" "$HL_FREQ_JSON" "True"
+assert_file_eq "freq_limits N reaches independent node" "$HL_DIR/freq_limits" "N"
+if printf '%s' "$HL_FREQ_JSON" | python3 -c "import json,sys; m=json.load(sys.stdin)['message']; assert 'weak, cold, old, or nearly empty battery' in m and 'shut down under load' in m and \"CPU OC's own cap remains\" in m" 2>/dev/null; then
+    ok "freq_limits=N returns weak-battery shutdown and CPU-OC-cap warnings"
+else
+    fail "freq_limits warning payload incorrect: $HL_FREQ_JSON"
+fi
+HL_CONFIG_JSON="$(run_ctl export-config)"
+if printf '%s' "$HL_CONFIG_JSON" | python3 -c "import json,sys; s=json.load(sys.stdin)['saved']; assert not {'ttj_mc','hold_budget','freq_limits','helioz_limits'} & set(s)" 2>/dev/null; then
+    ok "helioz_limits values are absent from persistent config"
+else
+    fail "helioz_limits leaked into persistent config: $HL_CONFIG_JSON"
+fi
+
+# Neither safe boot-apply nor the module thermal daemon may alter runtime-only values.
+run_ctl disarm-boot >/dev/null
+run_ctl set-config apply_safe_on_boot 1 >/dev/null
+run_ctl boot-apply >/dev/null
+assert_file_eq "boot-apply does not reset runtime ttj_mc" "$HL_DIR/ttj_mc" "105000"
+assert_file_eq "boot-apply does not reset runtime hold_budget" "$HL_DIR/hold_budget" "N"
+assert_file_eq "boot-apply does not reset runtime freq_limits" "$HL_DIR/freq_limits" "N"
+run_ctl set-config thermal_safety_cutoff_mc 95000 >/dev/null
+printf '96000\n' > "$MOCK/sys/class/thermal/thermal_zone0/temp"
+run_ctl daemon-tick >/dev/null
+assert_file_eq "thermal safety cutoff leaves built-in ttj_mc untouched" "$HL_DIR/ttj_mc" "105000"
+assert_file_eq "thermal safety cutoff leaves built-in freq_limits untouched" "$HL_DIR/freq_limits" "N"
+printf '52000\n' > "$MOCK/sys/class/thermal/thermal_zone0/temp"
+run_ctl set-config thermal_safety_cutoff_mc 0 >/dev/null
+
+# The effective maximum can be lower than the defconfig ceiling.
+sed -i 's/ttj_mc takes 60000 to 110000 mC/ttj_mc takes 60000 to 100000 mC/' "$HL_DIR/status"
+HL_LIMITED_STATUS="$(run_ctl status thermal)"
+if printf '%s' "$HL_LIMITED_STATUS" | python3 -c "import json,sys; h=json.load(sys.stdin)['helioz_limits']; assert h['ttj_max_mc']=='100000' and h['heat_state']=='available'" 2>/dev/null; then
+    ok "telemetry honors lower kernel-reported TTJ maximum"
+else
+    fail "lower kernel-reported TTJ maximum not parsed: $HL_LIMITED_STATUS"
+fi
+HL_LIMITED_OVER="$(run_ctl set-helioz-limits ttj_mc 100001 || true)"
+assert_json_ok "TTJ write above reported maximum is rejected" "$HL_LIMITED_OVER" "False"
+if printf '%s' "$HL_LIMITED_OVER" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['code']==22 and '60000..100000' in d['message']" 2>/dev/null; then
+    ok "TTJ rejection reports the effective 100000 maximum"
+else
+    fail "effective-maximum rejection incorrect: $HL_LIMITED_OVER"
+fi
+assert_json_ok "TTJ write at reported maximum is accepted" "$(run_ctl set-helioz-limits ttj_mc 100000)" "True"
+assert_file_eq "effective-maximum boundary reaches node" "$HL_DIR/ttj_mc" "100000"
+sed -i 's/ttj_mc takes 60000 to 100000 mC/ttj_mc takes 60000 to 110000 mC/' "$HL_DIR/status"
+
+run_ctl reset-stock >/dev/null
+assert_file_eq "explicit reset restores helioz ttj_mc=0" "$HL_DIR/ttj_mc" "0"
+assert_file_eq "explicit reset restores hold_budget=Y" "$HL_DIR/hold_budget" "Y"
+assert_file_eq "explicit reset restores freq_limits=Y" "$HL_DIR/freq_limits" "Y"
+mv "$HL_DIR/freq_limits" "$HL_DIR/freq_limits.off"
+mkdir "$HL_DIR/freq_limits"
+HL_RESET_FAILURE="$(run_ctl reset-stock || true)"
+assert_json_ok "explicit reset reports a failed helioz_limits restoration" "$HL_RESET_FAILURE" "False"
+rmdir "$HL_DIR/freq_limits"
+mv "$HL_DIR/freq_limits.off" "$HL_DIR/freq_limits"
+assert_file_eq "failed reset still restores independent TTJ node" "$HL_DIR/ttj_mc" "0"
+assert_file_eq "failed reset still restores independent budget node" "$HL_DIR/hold_budget" "Y"
+
+mv "$HL_DIR" "$HL_DIR.off"
+HL_MISSING_RAW="$(run_ctl helioz-limits-status || true)"
+assert_json_ok "raw status reports missing interface" "$HL_MISSING_RAW" "False"
+HL_MISSING_WRITE="$(run_ctl set-helioz-limits freq_limits N || true)"
+assert_json_ok "writer reports missing built-in interface" "$HL_MISSING_WRITE" "False"
+if printf '%s' "$HL_MISSING_WRITE" | python3 -c "import json,sys; assert json.load(sys.stdin)['code']==127" 2>/dev/null; then
+    ok "missing helioz_limits interface returns availability error 127"
+else
+    fail "missing interface error incorrect: $HL_MISSING_WRITE"
+fi
+HL_MISSING_STATUS="$(run_ctl status thermal)"
+if printf '%s' "$HL_MISSING_STATUS" | python3 -c "import json,sys; h=json.load(sys.stdin)['helioz_limits']; assert h['available'] is False and h['status_available'] is False and h['ttj_available'] is False" 2>/dev/null; then
+    ok "telemetry reports built-in interface absent without affecting module thermal data"
+else
+    fail "missing-interface telemetry incorrect: $HL_MISSING_STATUS"
+fi
+mv "$HL_DIR.off" "$HL_DIR"
+
+mv "$HL_DIR/freq_limits" "$HL_DIR/freq_limits.off"
+assert_json_ok "hold_budget remains writable when freq_limits is absent" "$(run_ctl set-helioz-limits hold_budget Y)" "True"
+assert_json_ok "missing freq_limits node is rejected independently" "$(run_ctl set-helioz-limits freq_limits Y || true)" "False"
+HL_PARTIAL_STATUS="$(run_ctl status thermal)"
+if printf '%s' "$HL_PARTIAL_STATUS" | python3 -c "import json,sys; h=json.load(sys.stdin)['helioz_limits']; assert h['available'] is True and h['hold_budget_available'] is True and h['freq_limits_available'] is False" 2>/dev/null; then
+    ok "telemetry tracks each helioz_limits node independently"
+else
+    fail "partial-interface telemetry incorrect: $HL_PARTIAL_STATUS"
+fi
+mv "$HL_DIR/freq_limits.off" "$HL_DIR/freq_limits"
+run_ctl disarm-boot >/dev/null
 
 echo "== 8. TCP & VM controls =="
 assert_json_ok "tcp cubic" "$(run_ctl set-net tcp_congestion cubic)" "True"
@@ -591,6 +791,149 @@ else
     fail "Preview boot-guard state machine"
 fi
 
+echo "== 11c. Preview thermal boundaries match the CLI =="
+if node -e '
+const assert = require("assert");
+global.window = global;
+require(process.argv[1]);
+const bridge = global.HeliosBridge;
+(async () => {
+  let r = await bridge.call("set-thermal", "ttj_floor_mc", "110000");
+  assert.strictEqual(r.ok, true);
+  r = await bridge.call("set-thermal", "ttj_floor_mc", "110001");
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 22);
+  assert(r.message.includes("60000..110000"));
+  let s = await bridge.call("status");
+  assert.strictEqual(s.thermal.ttj_floor_mc, "110000");
+  r = await bridge.call("set-thermal", "gpu_ceiling_mc", "110000");
+  assert.strictEqual(r.ok, true);
+  r = await bridge.call("set-thermal", "gpu_ceiling_mc", "110001");
+  assert.strictEqual(r.ok, false);
+  bridge.setSimFlags({ cpuLimitLoaded: true });
+  r = await bridge.call("set-thermal", "cpu_ceiling_mc", "110000");
+  assert.strictEqual(r.ok, true);
+  r = await bridge.call("set-thermal", "cpu_ceiling_mc", "110001");
+  assert.strictEqual(r.ok, false);
+  assert(r.message.includes("60000..110000"));
+  s = await bridge.call("status");
+  assert.strictEqual(s.thermal.cpu_ceiling_mc, "110000");
+  const pairs = [
+    "cpu_little_khz=0", "cpu_big_khz=0", "cpu_little_uv=0", "cpu_big_uv=0",
+    "eem_clamp_0=0", "eem_clamp_1=0", "eem_clamp_2=0", "eem_clamp_3=0",
+    "eem_offset_0=0", "eem_offset_1=0", "eem_offset_2=0", "eem_offset_3=0",
+    "gpu_volt_steps=0", "gpu_oc_khz=0", "gpu_oc_uv=0", "ttj_floor_mc=110000"
+  ];
+  r = await bridge.call("apply-tuning-preset", ...pairs);
+  assert.strictEqual(r.ok, true);
+  pairs[pairs.length - 1] = "ttj_floor_mc=110001";
+  r = await bridge.call("apply-tuning-preset", ...pairs);
+  assert.strictEqual(r.ok, false);
+  s = await bridge.call("status");
+  assert.strictEqual(s.thermal.ttj_floor_mc, "110000");
+})().catch((error) => { console.error(error); process.exit(1); });
+' "$REPO_ROOT/module/webroot/bridge.js"; then
+    ok "Preview accepts 110000 for all three module thermal controls and rejects 110001"
+else
+    fail "Preview thermal boundary validation"
+fi
+
+echo "== 11d. Preview built-in helioz_limits parity & availability =="
+if node -e '
+const assert = require("assert");
+global.window = global;
+require(process.argv[1]);
+const bridge = global.HeliosBridge;
+(async () => {
+  let s = await bridge.call("status");
+  assert.strictEqual(s.helioz_limits.available, true);
+  assert.strictEqual(s.helioz_limits.ttj_mc, "0");
+  assert.strictEqual(s.helioz_limits.hold_budget, "Y");
+  assert.strictEqual(s.helioz_limits.freq_limits, "Y");
+  assert.strictEqual(s.helioz_limits.heat_state, "available");
+  assert(s.helioz_limits.status_raw.includes("hardware reset at 113500 mC"));
+
+  let r = await bridge.call("set-helioz-limits", "ttj_mc", "105000");
+  assert.strictEqual(r.ok, true);
+  assert(r.message.includes("Runtime only") && r.message.includes("accelerated-wear"));
+  r = await bridge.call("set-helioz-limits", "ttj_mc", "110001");
+  assert.strictEqual(r.ok, false);
+  r = await bridge.call("set-helioz-limits", "hold_budget", "N");
+  assert.strictEqual(r.ok, true);
+  r = await bridge.call("set-helioz-limits", "freq_limits", "N");
+  assert.strictEqual(r.ok, true);
+  assert(r.message.includes("weak, cold, old, or nearly empty battery"));
+  r = await bridge.call("helioz-limits-status");
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.read_only, true);
+  assert(r.status.includes("frequency limits: ignored"));
+  r = await bridge.call("set-helioz-limits", "status", "0");
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 13);
+
+  const cfg = await bridge.call("export-config");
+  for (const key of ["ttj_mc", "hold_budget", "freq_limits", "helioz_limits"]) assert(!(key in cfg.saved));
+  await bridge.call("set-config", "apply_safe_on_boot", "1");
+  await bridge.call("boot-apply");
+  await bridge.call("daemon-tick");
+  s = await bridge.call("status");
+  assert.strictEqual(s.helioz_limits.ttj_mc, "105000");
+  assert.strictEqual(s.helioz_limits.hold_budget, "N");
+  assert.strictEqual(s.helioz_limits.freq_limits, "N");
+
+  bridge.setSimFlags({ heliozTtjMaxMc: 100000 });
+  r = await bridge.call("set-helioz-limits", "ttj_mc", "100001");
+  assert.strictEqual(r.ok, false);
+  assert(r.message.includes("60000..100000"));
+  r = await bridge.call("set-helioz-limits", "ttj_mc", "100000");
+  assert.strictEqual(r.ok, true);
+  s = await bridge.call("status");
+  assert.strictEqual(s.helioz_limits.ttj_max_mc, "100000");
+
+  await bridge.call("reset-stock");
+  s = await bridge.call("status");
+  assert.strictEqual(s.helioz_limits.ttj_mc, "0");
+  assert.strictEqual(s.helioz_limits.hold_budget, "Y");
+  assert.strictEqual(s.helioz_limits.freq_limits, "Y");
+
+  bridge.setSimFlags({ heliozHeatAvailable: false });
+  r = await bridge.call("set-helioz-limits", "ttj_mc", "95000");
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 19);
+  assert(r.message.includes("ENODEV"));
+  r = await bridge.call("set-helioz-limits", "ttj_mc", "0");
+  assert.strictEqual(r.ok, true);
+  r = await bridge.call("set-helioz-limits", "hold_budget", "N");
+  assert.strictEqual(r.ok, true);
+  r = await bridge.call("set-helioz-limits", "freq_limits", "N");
+  assert.strictEqual(r.ok, true);
+  s = await bridge.call("status");
+  assert.strictEqual(s.helioz_limits.heat_state, "unavailable");
+  assert(s.helioz_limits.status_raw.includes("heat control of the firmware was not found"));
+
+  bridge.setSimFlags({ heliozHeatAvailable: true, heliozLimitsLoaded: false });
+  s = await bridge.call("status");
+  assert.strictEqual(s.helioz_limits.available, false);
+  r = await bridge.call("set-helioz-limits", "freq_limits", "Y");
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 127);
+  r = await bridge.call("helioz-limits-status");
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 127);
+
+  bridge.setSimFlags({ heliozLimitsLoaded: true, heliozTtjMaxMc: 110000 });
+  await bridge.call("reset-stock");
+  s = await bridge.call("status");
+  assert.strictEqual(s.helioz_limits.ttj_mc, "0");
+  assert.strictEqual(s.helioz_limits.hold_budget, "Y");
+  assert.strictEqual(s.helioz_limits.freq_limits, "Y");
+})().catch((error) => { console.error(error); process.exit(1); });
+' "$REPO_ROOT/module/webroot/bridge.js"; then
+    ok "Preview helioz_limits defaults, warnings, range, ENODEV, raw status and runtime-only behavior"
+else
+    fail "Preview helioz_limits parity"
+fi
+
 echo "== 12. New module features (battery, cpufreq, storage, vfs, drop-caches, diag, dmesg) =="
 if printf '%s' "$STATUS_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['battery']['capacity']=='82' and d['battery']['health']=='Good' and len(d['cpufreq']['policies'])==2 and d['cpufreq']['loadavg']=='1.25 1.40 1.15' and d['storage']['device']=='mmcblk0' and d['storage']['scheduler']=='mq-deadline' and d['vm']['vfs_cache_pressure']=='100'" 2>/dev/null; then
     ok "status includes battery, cpufreq, storage, vfs_cache_pressure"
@@ -636,10 +979,10 @@ printf 'BIG: 825000\n' > "$MOCK/proc/eem/eem_cur_volt"
 printf '0 0\n' > "$MOCK/proc/eem/eem_offset"
 printf '0 0\n' > "$MOCK/proc/eem/eem_setclamp"
 OV_JSON="$(run_ctl status overview)"
-if printf '%s' "$OV_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and d['scope']=='overview' and d['eem']['cur_volt_raw']=='' and d['gpu']['opp_table_raw']=='' and d['gpu']['limit_table_raw']=='' and d['gpu']['gpufreq_status_raw']=='' and d['cpu_oc']['log_raw']==''" 2>/dev/null; then
-    ok "status overview skips MCUPM eem_cur_volt & heavy GPU/OC logs"
+if printf '%s' "$OV_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and d['scope']=='overview' and d['eem']['cur_volt_raw']=='' and d['gpu']['opp_table_raw']=='' and d['gpu']['limit_table_raw']=='' and d['gpu']['gpufreq_status_raw']=='' and d['cpu_oc']['log_raw']=='' and d['helioz_limits']['ttj_max_mc']=='110000' and 'hardware reset at 113500 mC' in d['helioz_limits']['status_raw']" 2>/dev/null; then
+    ok "status overview skips heavy logs but retains raw helioz_limits status and range"
 else
-    fail "status overview leaked heavy reads"
+    fail "status overview scoped telemetry incorrect"
 fi
 EEM_JSON="$(run_ctl status eem)"
 if printf '%s' "$EEM_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and d['scope']=='eem' and len(d['eem']['cur_volt_raw'])>0 and len(d['eem']['offset_raw'])>0" 2>/dev/null; then
@@ -754,6 +1097,14 @@ invalid.gpuOffsetSteps = 0; invalid.eemClamp2 = 71;
 assert.strictEqual(PS.validateValues(invalid).ok, false);
 invalid.eemClamp2 = 0; invalid.ttjFloorC = 59;
 assert.strictEqual(PS.validateValues(invalid).ok, false);
+invalid.ttjFloorC = 110;
+assert.strictEqual(PS.validateValues(invalid).ok, true);
+assert(PS.toCommandArgs({ values: invalid }).includes("ttj_floor_mc=110000"));
+invalid.ttjFloorC = 111;
+assert.strictEqual(PS.validateValues(invalid).ok, false);
+const runtimeOnly = PS.copyValues(a.values);
+runtimeOnly.heliozTtjMc = 105000;
+assert.strictEqual(PS.validateValues(runtimeOnly).ok, false, "runtime-only helioz_limits must not enter portable presets");
 const current = PS.fromStatus({
   cpu_oc: { little_khz: "2100000", big_khz: "0", little_uv: "812500", big_uv: "0" },
   gpu: { volt_offset_steps: "-2", oc_khz: "1200000", oc_uv: "900000" },
@@ -773,6 +1124,36 @@ assert.strictEqual(current.gpuMv, 900);
 assert.strictEqual(PS.toCommandArgs({ values: current }).length, 16);
 console.log("  [PASS] preset schema v2, migration, starters & JSON round-trip assertions passed");
 ' "$REPO_ROOT/module/webroot/presets.js" && PASS=$((PASS + 1)) || fail "preset schema unit tests"
+
+echo "== 14b. Thermal slider and quick-preset ranges =="
+if node -e '
+const assert = require("assert");
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[1], "utf8");
+function slider(id, expected) {
+  const tag = html.match(new RegExp("<input[^>]*id=\\\"" + id + "\\\"[^>]*>"));
+  assert(tag, `Missing slider ${id}`);
+  const max = tag[0].match(/\bmax=\"([^\"]+)\"/);
+  assert(max, `Missing max for ${id}`);
+  assert.strictEqual(max[1], String(expected), `${id} maximum`);
+}
+slider("ttjFloorSlider", 110);
+slider("gpuCeilSlider", 110);
+slider("cpuCeilSlider", 110);
+slider("hlTtjSlider", 110);
+assert(html.includes("data-therm-preset=\"ttj_floor_mc:110000\""));
+assert(html.includes("data-therm-preset=\"gpu_ceiling_mc:110000\""));
+assert(html.includes("data-therm-preset=\"cpu_ceiling_mc:110000\""));
+assert(html.includes("data-hl-ttj=\"0\"") && html.includes("data-hl-ttj=\"110000\""));
+assert(html.includes("ttj_mc=0</code>, <code>hold_budget=Y</code>, <code>freq_limits=Y</code>"));
+assert(html.includes("Weak battery:") && html.includes("Heat / wear:"));
+assert(html.includes("runtime only") && html.includes("Raw kernel status (read-only)"));
+console.log("  [PASS] all module sliders and built-in TTJ reach 110 C; stock defaults and warnings are visible");
+' "$REPO_ROOT/module/webroot/index.html"; then
+    PASS=$((PASS + 1))
+else
+    fail "thermal slider range markup"
+fi
 
 echo "== 15. Guarded CPU/GPU/EEM/thermal preset batch writer =="
 run_ctl reset-stock >/dev/null
@@ -805,6 +1186,13 @@ apply_preset_thermal() {
         eem_clamp_0=0 eem_clamp_1=0 eem_clamp_2=0 eem_clamp_3=0 \
         eem_offset_0=0 eem_offset_1=0 eem_offset_2=0 eem_offset_3=0 \
         gpu_volt_steps=0 gpu_oc_khz=0 gpu_oc_uv=0 ttj_floor_mc=78000
+}
+apply_preset_ttj_boundary() {
+    run_ctl apply-tuning-preset \
+        cpu_little_khz=0 cpu_big_khz=0 cpu_little_uv=0 cpu_big_uv=0 \
+        eem_clamp_0=0 eem_clamp_1=0 eem_clamp_2=0 eem_clamp_3=0 \
+        eem_offset_0=0 eem_offset_1=0 eem_offset_2=0 eem_offset_3=0 \
+        gpu_volt_steps=0 gpu_oc_khz=0 gpu_oc_uv=0 ttj_floor_mc="$1"
 }
 assert_json_ok "preset A CPU OC + GPU UV accepted" "$(apply_preset_a)" "True"
 assert_file_eq "preset A little CPU clock" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2100000"
@@ -856,6 +1244,14 @@ INVALID_PRESET="$(run_ctl apply-tuning-preset \
     gpu_volt_steps=-21 gpu_oc_khz=0 gpu_oc_uv=0 ttj_floor_mc=0 || true)"
 assert_json_ok "invalid preset value rejected" "$INVALID_PRESET" "False"
 assert_file_eq "invalid preset cannot reset clocks during preflight" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
+TTJ_PRESET_MAX="$(apply_preset_ttj_boundary 110000)"
+assert_json_ok "preset batch accepts TTJ 110000 boundary" "$TTJ_PRESET_MAX" "True"
+assert_file_eq "preset batch writes TTJ 110000" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "110000"
+run_ctl set-cpu-oc little_khz 2400000 >/dev/null
+TTJ_PRESET_OVER="$(apply_preset_ttj_boundary 110001 || true)"
+assert_json_ok "preset batch rejects TTJ 110001" "$TTJ_PRESET_OVER" "False"
+assert_file_eq "invalid TTJ preset cannot reset clocks during preflight" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
+assert_file_eq "invalid TTJ preset leaves prior thermal value unchanged" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc" "110000"
 MISSING_KEY="$(run_ctl apply-tuning-preset cpu_little_khz=0 cpu_big_khz=0 cpu_little_uv=0 cpu_big_uv=0 eem_offset_0=0 eem_offset_1=0 gpu_volt_steps=0 gpu_oc_khz=0 || true)"
 assert_json_ok "incomplete preset rejected" "$MISSING_KEY" "False"
 # Force a write-time (not preflight) thermal failure and verify clock recovery.

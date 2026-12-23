@@ -1,4 +1,4 @@
-/* Helios Kernel Extension — WebUI Controller (Crimson-Ember Glass Edition) */
+/* Helios Kernel Extension — WebUI Controller */
 (function () {
   'use strict';
 
@@ -29,14 +29,14 @@
     'kyber': 'Latency-target NVMe/flash'
   };
   const VISUAL_DEFAULTS = {
-    liveBlur: true,
+    liveBlur: false,
     bgBlur: 18,
     heroBlur: 4,
     cardBlur: 16,
     dim: 52,
-    particles: true,
-    tilt: true,
-    backdrop: true
+    particles: false,
+    tilt: false,
+    backdrop: false
   };
   const TAB_TITLES = {
     overview: ['Overview', 'SM-A075F · MT6789 · HeliosKernel'],
@@ -46,7 +46,7 @@
     presets: ['CPU, GPU, EEM & Thermal Presets', 'All EEM banks · TTJ floor · import & export'],
     thermal: ['Thermal Control', 'ttj_floor_mc, ceilings & maintain daemon'],
     network: ['Network, I/O & VM', 'TCP, qdisc, block scheduler & RAM'],
-    settings: ['Config & Visual Studio', 'Live blur, boot guard & diagnostics']
+    settings: ['Settings', 'Appearance, boot guard & diagnostics']
   };
 
   let state = {
@@ -73,10 +73,10 @@
     presetTransferMode: 'export'
   };
 
-  /* ---------------- Visual Studio & Live Blur ---------------- */
+  /* ---------------- Optional Appearance & Live Blur ---------------- */
   function loadVisual() {
     try {
-      state.visual = Object.assign({}, VISUAL_DEFAULTS, JSON.parse(localStorage.getItem('helios_visual_v3') || '{}'));
+      state.visual = Object.assign({}, VISUAL_DEFAULTS, JSON.parse(localStorage.getItem('helios_visual_v4') || '{}'));
     } catch (_) {
       state.visual = Object.assign({}, VISUAL_DEFAULTS);
     }
@@ -84,7 +84,7 @@
   }
 
   function saveVisual() {
-    try { localStorage.setItem('helios_visual_v3', JSON.stringify(state.visual)); } catch (_) {}
+    try { localStorage.setItem('helios_visual_v4', JSON.stringify(state.visual)); } catch (_) {}
     applyVisual();
   }
 
@@ -267,6 +267,7 @@
     }
 
     document.addEventListener('pointerdown', (ev) => {
+      if (!state.visual.liveBlur) return;
       const btn = ev.target.closest('.btn, .nav-item, .hero-mode-btn, .algo-card, .gov-chip');
       if (!btn || btn.disabled) return;
       const r = btn.getBoundingClientRect();
@@ -308,6 +309,7 @@
     if (!next.storage && prev.storage) merged.storage = prev.storage;
     if (!next.network && prev.network) merged.network = prev.network;
     if (!next.vm && prev.vm) merged.vm = prev.vm;
+    if (!next.helioz_limits && prev.helioz_limits) merged.helioz_limits = prev.helioz_limits;
     if (next.eem && prev.eem) {
       merged.eem = Object.assign({}, prev.eem, next.eem);
       if (!next.eem.cur_volt_raw && prev.eem.cur_volt_raw) merged.eem.cur_volt_raw = prev.eem.cur_volt_raw;
@@ -394,7 +396,12 @@
       const scope = scopeForTab(state.tab);
       const { result: res, status } = await bridge.callWithStatus(scope, cmd, ...args);
       if (res && res.ok) {
-        toast(res.message || `${cmd} applied`, 'ok');
+        // Full helioz_limits warnings stay beside the controls; a multi-line
+        // kernel warning toast must not cover the next Apply button on mobile.
+        const successMessage = cmd === 'set-helioz-limits'
+          ? `${(res.target || 'helioz_limits').replace('helioz_limits.', '')} applied · runtime only; review the warnings in this card.`
+          : (res.message || `${cmd} applied`);
+        toast(successMessage, 'ok');
         state.dirtySliders.clear();
         if (status && status.ok) {
           applyStatus(status, scope);
@@ -490,6 +497,7 @@
     const gpuParsed = P.parseGpuStatus(s.gpu);
     const cpuParsed = P.parseCpuOcStatus(s.cpu_oc.status_raw);
     const b = s.battery || {};
+    const hl = s.helioz_limits || {};
 
     // Hero tags
     $('heroKernelTag').textContent = s.device.kernel;
@@ -557,6 +565,7 @@
       ['EEM Steps (cpuhvfs)', '/proc/eem/*', s.eem.available],
       ['Thermal Floor (ttj)', 'thermal_interface/ttj_floor_mc', s.thermal.ttj_floor_available],
       ['CPU SSRM Ceiling', 'cpufreq_limit/thermal_ceiling_mc', s.thermal.cpu_ceiling_available],
+      ['Built-in Limits under Load', 'helioz_limits/* (runtime only)', hl.available === true],
       ['Storage I/O Queue', s.storage && s.storage.available ? `/sys/block/${s.storage.device}/queue` : '/sys/block/*/queue', !!(s.storage && s.storage.available)]
     ];
     const activeCnt = matrix.filter((m) => m[2]).length;
@@ -803,8 +812,62 @@
     }
   }
 
+  function renderHeliozLimits(hl) {
+    if (!hl) return;
+    const available = hl.available === true;
+    $('heliozAvailability').textContent = available ? 'Available · runtime only' : 'Absent';
+    $('heliozAvailability').className = `pill ${available ? 'pill-emerald' : 'pill-muted'}`;
+    $('heliozUnavailable').classList.toggle('hidden', available);
+    $('heliozControls').classList.toggle('hidden', !available);
+    if (!available) {
+      $('hlStatusBox').textContent = 'Built-in helioz_limits interface unavailable.';
+      return;
+    }
+
+    const ttjAvailable = hl.ttj_available === true;
+    const heatAvailable = hl.heat_state === 'available';
+    const maxMc = Math.max(60000, Math.min(110000, Number(hl.ttj_max_mc) || 110000));
+    const maxC = Math.round(maxMc / 1000);
+    const ttj = Number(hl.ttj_mc) || 0;
+    $('hlTtjSlider').max = String(maxC);
+    $('hlTtjMaxLabel').textContent = `${maxC} °C`;
+    if (!state.dirtySliders.has('hl_ttj_mc')) {
+      $('hlTtjSlider').value = String(ttj > 0 ? Math.min(maxC, Math.round(ttj / 1000)) : Math.min(85, maxC));
+      $('hlTtjReadout').textContent = ttj > 0 ? `${Math.round(ttj / 1000)} °C` : '0 (Stock)';
+    }
+    $('hlTtjSlider').disabled = !ttjAvailable || !heatAvailable;
+    $('btnApplyHlTtj').disabled = !ttjAvailable || !heatAvailable;
+    document.querySelectorAll('[data-hl-ttj]').forEach((button) => {
+      const value = Number(button.dataset.hlTtj);
+      button.disabled = !ttjAvailable || (value > 0 && (!heatAvailable || value > maxMc));
+    });
+    const heatText = hl.heat_state === 'unavailable'
+      ? 'Firmware heat control is unavailable: nonzero TTJ writes will fail; Stock (0), hold_budget, and freq_limits remain independent.'
+      : hl.heat_state === 'available' ? 'Firmware heat control is available.' : 'Firmware heat control state is not yet reported.';
+    $('hlHeatState').textContent = heatText;
+
+    const holdAvailable = hl.hold_budget_available === true;
+    const freqAvailable = hl.freq_limits_available === true;
+    const holdSelect = $('hlHoldBudgetSelect');
+    const freqSelect = $('hlFreqLimitsSelect');
+    if (!state.dirtySliders.has('hl_hold_budget') && (hl.hold_budget === 'Y' || hl.hold_budget === 'N')) holdSelect.value = hl.hold_budget;
+    if (!state.dirtySliders.has('hl_freq_limits') && (hl.freq_limits === 'Y' || hl.freq_limits === 'N')) freqSelect.value = hl.freq_limits;
+    holdSelect.disabled = !holdAvailable;
+    freqSelect.disabled = !freqAvailable;
+    document.querySelectorAll('[data-hl-flag]').forEach((button) => {
+      button.disabled = button.dataset.hlFlag === 'hold_budget' ? !holdAvailable : !freqAvailable;
+    });
+
+    const statusAvailable = hl.status_available === true;
+    $('btnRefreshHlStatus').disabled = !statusAvailable;
+    $('hlStatusBox').textContent = statusAvailable
+      ? (hl.status_raw || 'The kernel returned an empty status report.')
+      : 'Read-only status node unavailable.';
+  }
+
   function renderThermal(s) {
     const th = s.thermal;
+    renderHeliozLimits(s.helioz_limits);
     const socC = Number(th.soc_max_mc) / 1000;
     const col = tempColor(socC);
     const C = 2 * Math.PI * 48;
@@ -1396,6 +1459,8 @@
     // Preview mode toggles
     $('simToggleEem').addEventListener('change', (e) => { bridge.setSimFlags({ eemLoaded: e.target.checked }); refresh(true); });
     $('simToggleCpuLimit').addEventListener('change', (e) => { bridge.setSimFlags({ cpuLimitLoaded: e.target.checked }); refresh(true); });
+    $('simToggleHeliozLimits').addEventListener('change', (e) => { bridge.setSimFlags({ heliozLimitsLoaded: e.target.checked }); refresh(true); });
+    $('simToggleHeliozHeat').addEventListener('change', (e) => { bridge.setSimFlags({ heliozHeatAvailable: e.target.checked }); refresh(true); });
     $('btnClearBootGuardBanner').addEventListener('click', () => execAndRefresh('reset-boot-guard'));
 
     // Hero preset buttons & quick RAM drop
@@ -1532,6 +1597,35 @@
     document.querySelectorAll('[data-therm-preset]').forEach((b) => {
       b.addEventListener('click', () => { const [k, v] = b.dataset.thermPreset.split(':'); execAndRefresh('set-thermal', k, v); });
     });
+
+    // Built-in helioz_limits: explicit runtime writes only, never boot persistence.
+    $('hlTtjSlider').addEventListener('input', (e) => {
+      state.dirtySliders.add('hl_ttj_mc');
+      $('hlTtjReadout').textContent = `${e.target.value} °C`;
+    });
+    $('btnApplyHlTtj').addEventListener('click', () => execAndRefresh('set-helioz-limits', 'ttj_mc', String(Number($('hlTtjSlider').value) * 1000)));
+    document.querySelectorAll('[data-hl-ttj]').forEach((button) => {
+      button.addEventListener('click', () => execAndRefresh('set-helioz-limits', 'ttj_mc', button.dataset.hlTtj));
+    });
+    [['hlHoldBudgetSelect', 'hl_hold_budget'], ['hlFreqLimitsSelect', 'hl_freq_limits']].forEach(([id, key]) => {
+      $(id).addEventListener('change', () => state.dirtySliders.add(key));
+    });
+    document.querySelectorAll('[data-hl-flag]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const param = button.dataset.hlFlag;
+        const select = param === 'hold_budget' ? $('hlHoldBudgetSelect') : $('hlFreqLimitsSelect');
+        execAndRefresh('set-helioz-limits', param, select.value);
+      });
+    });
+    $('btnRefreshHlStatus').addEventListener('click', async () => {
+      const result = await bridge.call('helioz-limits-status');
+      if (result && result.ok) {
+        $('hlStatusBox').textContent = result.status || 'The kernel returned an empty status report.';
+        toast('Read-only helioz_limits status refreshed', 'ok');
+      } else {
+        toast((result && result.message) || 'Failed to read helioz_limits status', 'err');
+      }
+    });
     $('daemonEnableToggle').addEventListener('change', (e) => execAndRefresh('set-config', 'thermal_maintain_enabled', e.target.checked ? '1' : '0'));
     $('btnSaveDaemonCfg').addEventListener('click', () => execAndRefresh(
       'set-config-batch',
@@ -1567,7 +1661,7 @@
       $('vmVfsSlider').value
     ));
 
-    // Visual Studio controls
+    // Optional Appearance controls
     $('fxLiveBlurToggle').addEventListener('change', (e) => { state.visual.liveBlur = e.target.checked; saveVisual(); });
     $('fxBgBlurSlider').addEventListener('input', (e) => { state.visual.bgBlur = Number(e.target.value); saveVisual(); });
     $('fxHeroBlurSlider').addEventListener('input', (e) => { state.visual.heroBlur = Number(e.target.value); saveVisual(); });
@@ -1576,7 +1670,7 @@
     $('fxParticlesToggle').addEventListener('change', (e) => { state.visual.particles = e.target.checked; saveVisual(); });
     $('fxTiltToggle').addEventListener('change', (e) => { state.visual.tilt = e.target.checked; saveVisual(); });
     $('fxBackdropToggle').addEventListener('change', (e) => { state.visual.backdrop = e.target.checked; saveVisual(); });
-    $('btnResetVisuals').addEventListener('click', () => { state.visual = Object.assign({}, VISUAL_DEFAULTS); saveVisual(); toast('Visual look reset', 'ok'); });
+    $('btnResetVisuals').addEventListener('click', () => { state.visual = Object.assign({}, VISUAL_DEFAULTS); saveVisual(); toast('Simple look restored', 'ok'); });
 
     // Config, Boot Guard & Diagnostics
     $('cfgSafeBoot').addEventListener('change', (e) => execAndRefresh('set-config', 'apply_safe_on_boot', e.target.checked ? '1' : '0'));
