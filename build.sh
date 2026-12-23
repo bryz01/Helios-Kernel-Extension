@@ -14,7 +14,7 @@ for f in "$MOD_DIR/bin/heliosctl" "$MOD_DIR/customize.sh" "$MOD_DIR/service.sh" 
     sh -n "$f"
 done
 if command -v node >/dev/null 2>&1; then
-    for f in "$MOD_DIR/webroot/parsers.js" "$MOD_DIR/webroot/bridge.js" "$MOD_DIR/webroot/app.js"; do
+    for f in "$MOD_DIR/webroot/parsers.js" "$MOD_DIR/webroot/presets.js" "$MOD_DIR/webroot/bridge.js" "$MOD_DIR/webroot/app.js"; do
         node --check "$f"
     done
 else

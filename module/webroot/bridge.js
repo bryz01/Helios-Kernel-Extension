@@ -62,6 +62,12 @@
   const sim = {
     eemLoaded: true,
     cpuLimitLoaded: false,
+    heliozLimitsLoaded: true,
+    heliozHeatAvailable: true,
+    hlTtjMaxMc: 110000,
+    hlTtjMc: 0,
+    hlHoldBudget: 'Y',
+    hlFreqLimits: 'Y',
     tick: 0,
     littleKhz: 0,
     bigKhz: 0,
@@ -98,12 +104,33 @@
     safeBoot: false,
     ocBoot: false,
     bootGuard: 0,
+    bootNotice: '',
     daemonLog: ['[12:00:01] Thermal maintain daemon initialized (preview)'],
     cpuLog: ['18 s ago: initialized preview telemetry (HeliosKernel 5.10.233)']
   };
 
   function simStepVolt(baseUv, steps) {
     return Math.round(baseUv + steps * 6250);
+  }
+
+  function buildSimHeliozStatus(socMc, littleEffKhz, bigEffKhz) {
+    if (!sim.heliozLimitsLoaded) return '';
+    const heat = sim.heliozHeatAvailable
+      ? [
+          `heat: the firmware ${sim.hlTtjMc ? `gets a target of ${sim.hlTtjMc} mC or more` : 'is left at its own target'} (ttj_mc=${sim.hlTtjMc})`,
+          `  target of the firmware in mC, cpu/gpu/apu: ${sim.hlTtjMc || 95000} ${sim.hlTtjMc || 85000} ${sim.hlTtjMc || 95000}; before the heat service started: 95000 95000 95000`,
+          `  power budget, cpu/gpu/apu: ${sim.hlHoldBudget === 'Y' && sim.hlTtjMc ? 'unset unset unset' : '4200 4200 4200'}; hold_budget=${sim.hlHoldBudget}`,
+          `  trip point 0 of gpu2: ${sim.hlTtjMc || 85000} mC, was 85000 mC`,
+          `  hottest sensor now, in mC: little ${socMc - 1800} big ${socMc} gpu ${socMc - 3200}; highest since ttj_mc was set: ${socMc}`
+        ].join('\n')
+      : 'heat: the heat control of the firmware was not found, ttj_mc is not available';
+    return [
+      heat,
+      `frequency limits: ${sim.hlFreqLimits === 'N' ? 'ignored (freq_limits is N)' : 'honored (freq_limits is Y)'}`,
+      `  cpu 0-5: cpufreq goes up to ${littleEffKhz} kHz`,
+      `  cpu 6-7: cpufreq goes up to ${bigEffKhz} kHz`,
+      `ttj_mc takes 60000 to ${sim.hlTtjMaxMc} mC. Not touched: the hardware reset at 113500 mC, the power-off of the kernel at 113500 mC`
+    ].join('\n');
   }
 
   function buildSimStatus() {
@@ -357,6 +384,20 @@
           { zone: 'thermal_zone5', type: 'battery', temp_mc: 33200 }
         ]
       },
+      helioz_limits: {
+        available: sim.heliozLimitsLoaded,
+        ttj_available: sim.heliozLimitsLoaded,
+        ttj_mc: sim.heliozLimitsLoaded ? String(sim.hlTtjMc) : '',
+        ttj_min_mc: 60000,
+        ttj_max_mc: sim.heliozLimitsLoaded ? String(sim.hlTtjMaxMc) : '',
+        heat_state: !sim.heliozLimitsLoaded ? 'unknown' : (sim.heliozHeatAvailable ? 'available' : 'unavailable'),
+        hold_budget_available: sim.heliozLimitsLoaded,
+        hold_budget: sim.heliozLimitsLoaded ? sim.hlHoldBudget : '',
+        freq_limits_available: sim.heliozLimitsLoaded,
+        freq_limits: sim.heliozLimitsLoaded ? sim.hlFreqLimits : '',
+        status_available: sim.heliozLimitsLoaded,
+        status_raw: buildSimHeliozStatus(socMc, littleEffKhz, bigEffKhz)
+      },
       network: {
         tcp_congestion: sim.tcpCong,
         tcp_available: 'reno cubic bbr',
@@ -386,7 +427,7 @@
         apply_safe_on_boot: sim.safeBoot,
         apply_oc_on_boot: sim.ocBoot,
         boot_guard_count: sim.bootGuard,
-        boot_notice: sim.bootGuard >= 2 ? 'Boot guard triggered (2 incomplete boots). Skipped OC/voltage/EEM.' : '',
+        boot_notice: sim.bootNotice,
         saved: {
           apply_safe_on_boot: sim.safeBoot ? '1' : '0',
           apply_oc_on_boot: sim.ocBoot ? '1' : '0',
@@ -397,6 +438,12 @@
           cpu_oc_check: sim.cpuCheck,
           eem_offset_0: String(sim.eemOffset[0]),
           eem_offset_1: String(sim.eemOffset[1]),
+          eem_offset_2: String(sim.eemOffset[2]),
+          eem_offset_3: String(sim.eemOffset[3]),
+          eem_clamp_0: String(sim.eemClamp[0]),
+          eem_clamp_1: String(sim.eemClamp[1]),
+          eem_clamp_2: String(sim.eemClamp[2]),
+          eem_clamp_3: String(sim.eemClamp[3]),
           gpu_volt_steps: String(sim.gpuSteps),
           gpu_oc_khz: String(sim.gpuOcKhz),
           gpu_oc_uv: String(sim.gpuOcUv),
@@ -425,6 +472,28 @@
         }
       }
     };
+  }
+
+  function simConfigError(key, value) {
+    const v = String(value);
+    switch (key) {
+      case 'apply_safe_on_boot':
+      case 'apply_oc_on_boot':
+      case 'thermal_maintain_enabled':
+        return v === '0' || v === '1' ? '' : 'Must be 0 or 1.';
+      case 'thermal_maintain_interval': {
+        if (!/^\d+$/.test(v)) return 'Must be integer seconds (5..120).';
+        const n = Number(v);
+        return Number.isSafeInteger(n) && n >= 5 && n <= 120 ? '' : 'Must be 5..120 seconds.';
+      }
+      case 'thermal_safety_cutoff_mc': {
+        if (!/^\d+$/.test(v)) return 'Must be 0 (disabled) or 85000..105000 mC.';
+        const n = Number(v);
+        return Number.isSafeInteger(n) && (n === 0 || (n >= 85000 && n <= 105000)) ? '' : 'Must be 0 or 85000..105000 mC.';
+      }
+      default:
+        return 'Unknown config key.';
+    }
   }
 
   function simExec(cmd, args) {
@@ -464,14 +533,56 @@
         return { ok: true, target: `gpu.${a0}`, applied: String(a1), code: 0, message: `Simulated gpu.${a0}=${a1}` };
       }
       case 'set-thermal': {
-        const n = Number(a1);
+        const thermalKeys = ['ttj_floor_mc', 'gpu_ceiling_mc', 'cpu_ceiling_mc'];
+        if (!thermalKeys.includes(a0)) return { ok: false, code: 22, message: 'Unknown thermal parameter.' };
+        const max = 110000;
+        const raw = String(a1);
+        const n = Number(raw);
+        if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || !(n === 0 || (n >= 60000 && n <= max))) {
+          return { ok: false, code: 22, message: `Must be 0 (stock) or 60000..${max} mC.` };
+        }
         if (a0 === 'ttj_floor_mc') sim.ttjFloorMc = n;
         else if (a0 === 'gpu_ceiling_mc') sim.gpuCeilMc = n;
-        else if (a0 === 'cpu_ceiling_mc') {
+        else {
           if (!sim.cpuLimitLoaded) return { ok: false, code: 127, message: 'cpufreq_limit.ko not loaded.' };
           sim.cpuCeilMc = n;
         }
         return { ok: true, target: `thermal.${a0}`, applied: String(a1), code: 0, message: `Simulated thermal.${a0}=${a1}` };
+      }
+      case 'helioz-limits-status': {
+        if (!sim.heliozLimitsLoaded) return { ok: false, code: 127, message: 'Built-in helioz_limits status is unavailable in this Preview profile.' };
+        const status = buildSimStatus().helioz_limits.status_raw;
+        return { ok: true, target: 'helioz_limits.status', read_only: true, status };
+      }
+      case 'set-helioz-limits': {
+        if (args.length !== 2) return { ok: false, code: 22, message: 'Expected ttj_mc|hold_budget|freq_limits and one value.' };
+        if (a0 === 'status') return { ok: false, code: 13, message: 'status is read-only. Use helioz-limits-status to read it.' };
+        if (!['ttj_mc', 'hold_budget', 'freq_limits'].includes(a0)) return { ok: false, code: 22, message: 'Unknown helioz_limits parameter.' };
+        if (!sim.heliozLimitsLoaded) return { ok: false, code: 127, message: 'Built-in helioz_limits is unavailable in this Preview profile.' };
+        let value;
+        if (a0 === 'ttj_mc') {
+          const raw = String(a1);
+          const n = Number(raw);
+          if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || !(n === 0 || (n >= 60000 && n <= sim.hlTtjMaxMc))) {
+            return { ok: false, code: 22, message: `Must be 0 or 60000..${sim.hlTtjMaxMc} mC.` };
+          }
+          if (n !== 0 && !sim.heliozHeatAvailable) return { ok: false, code: 19, message: 'Firmware heat control is unavailable (-ENODEV). Zero still restores stock; freq_limits and hold_budget remain independent.' };
+          value = n;
+          sim.hlTtjMc = n;
+        } else {
+          const raw = String(a1).toLowerCase();
+          if (['y', '1', 'true'].includes(raw)) value = 'Y';
+          else if (['n', '0', 'false'].includes(raw)) value = 'N';
+          else return { ok: false, code: 22, message: 'Expected Y or N.' };
+          if (a0 === 'hold_budget') sim.hlHoldBudget = value;
+          else sim.hlFreqLimits = value;
+        }
+        let message = 'Runtime only; not saved or re-applied at boot.';
+        if (sim.hlTtjMc > 0) message += ' Higher TTJ limits increase heat and accelerated-wear risk; real-firmware response above 95 °C is unverified.';
+        if (sim.hlFreqLimits === 'N') message += ' Aggregated cpufreq maximum requests are ignored (CPU OC’s own cap remains); a weak, cold, old, or nearly empty battery may shut down under load.';
+        if (a0 === 'hold_budget' && value === 'N') message += ' Firmware may lower power budgets and frequency while TTJ is raised.';
+        if (a0 === 'ttj_mc' && value === 0) message += ' Latest firmware-supplied targets were restored.';
+        return { ok: true, target: `helioz_limits.${a0}`, requested: String(a1), applied: String(value), code: 0, message };
       }
       case 'set-net': {
         if (a0 === 'tcp_congestion') sim.tcpCong = a1;
@@ -514,6 +625,9 @@
             `Model: ${s.device.model} (${s.device.device})`,
             `TCP/QDisc: ${s.network.tcp_congestion} / ${s.network.default_qdisc}`,
             `Thermal: ttj=${s.thermal.ttj_floor_mc} gpu=${s.thermal.gpu_ceiling_mc} cpu=${s.thermal.cpu_ceiling_mc || 'N/A'}`,
+            '--- helioz_limits (runtime only; not boot-applied) ---',
+            `ttj_mc=${s.helioz_limits.ttj_mc || 'N/A'} hold_budget=${s.helioz_limits.hold_budget || 'N/A'} freq_limits=${s.helioz_limits.freq_limits || 'N/A'}`,
+            s.helioz_limits.status_raw || 'N/A',
             '--- helioz_cpu_oc/status ---',
             s.cpu_oc.status_raw,
             '--- mtk_gpufreq_mt6789/oc_status ---',
@@ -535,9 +649,15 @@
           ].join('\n')
         };
       case 'set-config': {
+        const validationError = simConfigError(a0, a1);
+        if (validationError) return { ok: false, target: `config.${a0}`, requested: String(a1), applied: '', code: 22, message: validationError };
         if (a0 === 'apply_safe_on_boot') sim.safeBoot = a1 === '1';
-        else if (a0 === 'apply_oc_on_boot') sim.ocBoot = a1 === '1';
-        else if (a0 === 'thermal_maintain_enabled') {
+        else if (a0 === 'apply_oc_on_boot') {
+          if (a1 === '1' && (sim.bootNotice || sim.bootGuard >= 2)) {
+            return { ok: false, target: `config.${a0}`, applied: sim.ocBoot ? '1' : '0', code: 1, message: 'Boot guard is latched. Use Reset Boot Guard first; risky apply-on-boot stays OFF.' };
+          }
+          sim.ocBoot = a1 === '1';
+        } else if (a0 === 'thermal_maintain_enabled') {
           sim.maintainEnabled = a1 === '1';
           sim.daemonLog.push(`[preview] Daemon ${sim.maintainEnabled ? 'started' : 'stopped'}`);
         } else if (a0 === 'thermal_maintain_interval') sim.maintainInterval = Number(a1);
@@ -549,21 +669,111 @@
         return { ok: true, message: 'Restored HeliosKernel 4GB VM defaults (100/0/5/15).' };
       case 'reset-boot-guard':
         sim.bootGuard = 0;
-        return { ok: true, message: 'Boot guard counter reset.' };
+        sim.bootNotice = '';
+        sim.ocBoot = false;
+        return { ok: true, message: 'Boot guard reset; OC/voltage/EEM apply-on-boot is OFF. Review settings before re-enabling it.' };
+      case 'disarm-boot':
+        sim.safeBoot = false;
+        sim.ocBoot = false;
+        sim.maintainEnabled = false;
+        sim.bootGuard = 0;
+        sim.bootNotice = '';
+        return { ok: true, message: 'Preview boot apply and thermal daemon disarmed; saved tuning values were preserved.' };
+      case 'boot-apply':
+        if (sim.ocBoot) {
+          if (sim.bootNotice || sim.bootGuard >= 2) {
+            sim.bootGuard = 2;
+            sim.ocBoot = false;
+            sim.bootNotice = 'Boot guard LATCHED. Risky apply-on-boot is OFF; reset the guard before deliberately re-enabling it.';
+          } else {
+            sim.bootGuard += 1;
+          }
+        }
+        return { ok: true, message: sim.bootNotice || `Preview boot apply complete (guard ${sim.bootGuard}/2).` };
+      case 'boot-mark-ok':
+        if (sim.bootNotice) {
+          sim.ocBoot = false;
+          return { ok: true, message: 'Latched boot guard left intact; risky apply-on-boot remains OFF.' };
+        }
+        sim.bootGuard = 0;
+        return { ok: true, message: 'Ordinary incomplete-boot count cleared after the stability window.' };
       case 'reset-stock':
         sim.littleKhz = 0; sim.bigKhz = 0; sim.littleUv = 0; sim.bigUv = 0; sim.cpuCheck = 'Y';
         sim.eemOffset = [0, 0, 0, 0]; sim.eemClamp = [0, 0, 0, 0];
         sim.gpuSteps = 0; sim.gpuOcKhz = 0; sim.gpuOcUv = 0;
         sim.ttjFloorMc = 0; sim.gpuCeilMc = 0; sim.cpuCeilMc = 0;
+        sim.hlTtjMc = 0; sim.hlHoldBudget = 'Y'; sim.hlFreqLimits = 'Y';
         sim.maintainEnabled = false; sim.ocBoot = false;
-        return { ok: true, message: 'All CPU/GPU/EEM/thermal nodes reset to stock (0).' };
+        return { ok: true, message: 'CPU/GPU/EEM/module thermal nodes reset to 0; helioz_limits restored to 0/Y/Y.' };
+      case 'apply-tuning-preset': {
+        const required = [
+          'cpu_little_khz', 'cpu_big_khz', 'cpu_little_uv', 'cpu_big_uv',
+          'eem_clamp_0', 'eem_clamp_1', 'eem_clamp_2', 'eem_clamp_3',
+          'eem_offset_0', 'eem_offset_1', 'eem_offset_2', 'eem_offset_3',
+          'gpu_volt_steps', 'gpu_oc_khz', 'gpu_oc_uv', 'ttj_floor_mc'
+        ];
+        if (args.length !== 16) return { ok: false, code: 22, message: 'Expected all 16 CPU/GPU/EEM/thermal tuning key=value pairs.' };
+        const values = {};
+        for (const pair of args) {
+          const text = String(pair);
+          const split = text.indexOf('=');
+          if (split <= 0) return { ok: false, code: 22, message: `Invalid tuning pair: ${text}` };
+          const key = text.slice(0, split);
+          const raw = text.slice(split + 1);
+          if (!required.includes(key)) return { ok: false, code: 22, message: `Unknown tuning key: ${key}` };
+          if (Object.prototype.hasOwnProperty.call(values, key)) return { ok: false, code: 22, message: `Duplicate tuning key: ${key}` };
+          if (!/^-?\d+$/.test(raw)) return { ok: false, code: 22, message: `Invalid integer for ${key}.` };
+          const value = Number(raw);
+          if (!Number.isSafeInteger(value)) return { ok: false, code: 22, message: `Value is too large for ${key}.` };
+          let valid = false;
+          switch (key) {
+            case 'cpu_little_khz': valid = value === 0 || (value >= 2000000 && value <= 3500000); break;
+            case 'cpu_big_khz': valid = value === 0 || (value >= 2200000 && value <= 3500000); break;
+            case 'cpu_little_uv': valid = value === 0 || (value >= 812500 && value <= 1200000); break;
+            case 'cpu_big_uv': valid = value === 0 || (value >= 762500 && value <= 1200000); break;
+            case 'eem_offset_0': case 'eem_offset_1': case 'eem_offset_2': case 'eem_offset_3':
+            case 'eem_clamp_0': case 'eem_clamp_1': case 'eem_clamp_2': case 'eem_clamp_3':
+              valid = value >= -30 && value <= 70; break;
+            case 'gpu_volt_steps': valid = value >= -20 && value <= 32; break;
+            case 'gpu_oc_khz': valid = value === 0 || (value >= 1100000 && value <= 2000000); break;
+            case 'gpu_oc_uv': valid = value === 0 || (value >= 550000 && value <= 1100000); break;
+            case 'ttj_floor_mc': valid = value === 0 || (value >= 60000 && value <= 110000); break;
+          }
+          if (!valid) return { ok: false, code: 22, message: `Value out of range for ${key}: ${value}` };
+          values[key] = value;
+        }
+        for (const key of required) {
+          if (!Object.prototype.hasOwnProperty.call(values, key)) return { ok: false, code: 22, message: `Missing required tuning key: ${key}` };
+        }
+        const usesEem = required.filter((key) => key.startsWith('eem_')).some((key) => values[key] !== 0);
+        if (usesEem && !sim.eemLoaded) {
+          return { ok: false, code: 127, message: 'This preset uses EEM offsets or clamps, but cpuhvfs.ko is not loaded.' };
+        }
+        // Match the root writer's stock-clock transition, then commit the full recipe.
+        sim.littleKhz = 0; sim.bigKhz = 0; sim.gpuOcKhz = 0;
+        sim.littleKhz = values.cpu_little_khz;
+        sim.bigKhz = values.cpu_big_khz;
+        sim.littleUv = values.cpu_little_uv;
+        sim.bigUv = values.cpu_big_uv;
+        for (let bank = 0; bank < 4; bank++) {
+          sim.eemOffset[bank] = values[`eem_offset_${bank}`];
+          sim.eemClamp[bank] = values[`eem_clamp_${bank}`];
+        }
+        sim.gpuSteps = values.gpu_volt_steps;
+        sim.gpuOcKhz = values.gpu_oc_khz;
+        sim.gpuOcUv = values.gpu_oc_uv;
+        sim.ttjFloorMc = values.ttj_floor_mc;
+        sim.cpuLog.push('0 s ago: applied 16-value tuning preset (preview)');
+        return { ok: true, target: 'preset.cpu_gpu', applied: '16_values', code: 0, message: 'Applied all 16 tuning values (preview). Clocks transitioned through stock; verify EEM/thermal readback and temperatures.' };
+      }
       case 'apply-preset':
         if (a0 === 'stock') {
           sim.littleKhz = 0; sim.bigKhz = 0; sim.littleUv = 0; sim.bigUv = 0;
           sim.eemOffset = [0, 0, 0, 0]; sim.eemClamp = [0, 0, 0, 0];
           sim.gpuSteps = 0; sim.gpuOcKhz = 0; sim.gpuOcUv = 0;
           sim.ttjFloorMc = 0; sim.gpuCeilMc = 0; sim.cpuCeilMc = 0;
-          return { ok: true, message: 'Applied Stock preset.' };
+          sim.hlTtjMc = 0; sim.hlHoldBudget = 'Y'; sim.hlFreqLimits = 'Y';
+          return { ok: true, message: 'Applied Stock preset, including helioz_limits 0/Y/Y.' };
         } else if (a0 === 'cool') {
           sim.ttjFloorMc = 75000; sim.gpuCeilMc = 75000; sim.tcpCong = 'bbr'; sim.qdisc = 'fq';
           return { ok: true, message: 'Applied Cool preset (75 °C, BBR/fq).' };
@@ -584,13 +794,25 @@
         sim.vfsPressure = Number(args[4]);
         return { ok: true, message: `Applied VM values (${a0}/${a1}/${a2}/${args[3]}, vfs=${args[4]}).` };
       case 'set-config-batch': {
+        const pairs = args.map((kv) => {
+          const text = String(kv);
+          const i = text.indexOf('=');
+          return i > 0 ? [text.slice(0, i), text.slice(i + 1)] : null;
+        });
+        if (pairs.some((pair) => !pair)) return { ok: false, code: 22, message: 'Expected key=value pairs.' };
+        for (const [key, value] of pairs) {
+          const validationError = simConfigError(key, value);
+          if (validationError) return { ok: false, target: `config.${key}`, requested: value, applied: '', code: 22, message: validationError };
+        }
+        // Preflight the risky re-arm before changing any Preview flag.
+        if (pairs.some(([key, value]) => key === 'apply_oc_on_boot' && value === '1' && (sim.bootNotice || sim.bootGuard >= 2))) {
+          return { ok: false, code: 1, message: 'Boot guard is latched; import was not applied. Reset the guard first.' };
+        }
         let cnt = 0;
-        for (const kv of args) {
-          const i = String(kv).indexOf('=');
-          if (i > 0) {
-            simExec('set-config', [kv.slice(0, i), kv.slice(i + 1)]);
-            cnt++;
-          }
+        for (const [key, value] of pairs) {
+          const result = simExec('set-config', [key, value]);
+          if (!result.ok) return result;
+          cnt++;
         }
         return { ok: true, message: `Saved ${cnt} setting(s).` };
       }
@@ -695,6 +917,9 @@
     setSimFlags(opts) {
       if (typeof opts.eemLoaded === 'boolean') sim.eemLoaded = opts.eemLoaded;
       if (typeof opts.cpuLimitLoaded === 'boolean') sim.cpuLimitLoaded = opts.cpuLimitLoaded;
+      if (typeof opts.heliozLimitsLoaded === 'boolean') sim.heliozLimitsLoaded = opts.heliozLimitsLoaded;
+      if (typeof opts.heliozHeatAvailable === 'boolean') sim.heliozHeatAvailable = opts.heliozHeatAvailable;
+      if (Number.isSafeInteger(opts.heliozTtjMaxMc) && opts.heliozTtjMaxMc >= 60000 && opts.heliozTtjMaxMc <= 110000) sim.hlTtjMaxMc = opts.heliozTtjMaxMc;
     }
   };
 })(window);
