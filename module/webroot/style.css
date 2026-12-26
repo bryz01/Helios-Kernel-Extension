@@ -1354,7 +1354,19 @@ html[data-live-blur="on"] .hero-title { color: #f8fafc; text-shadow: 0 2px 8px r
 html[data-live-blur="on"] .hero-title span { color: #fda4af; -webkit-text-fill-color: #fda4af; }
 html[data-live-blur="on"] .hero-desc { color: #e2e8f0; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8); }
 
-/* Readable mobile labels; swipe the rail instead of shrinking eight items. */
+/* Memory runtime controls and explicit, privacy-aware report generation. */
+.memory-profile-actions { align-items: stretch; }
+.memory-profile-actions .btn { flex: 1 1 220px; }
+#memoryActionStatus { padding: 10px 12px; border-left: 2px solid var(--cyan); background: var(--surface-2); border-radius: 0 8px 8px 0; overflow-wrap: anywhere; }
+#mmSwapinSelect, #mmLowfileSelect { flex: 1 1 260px; min-width: 0; }
+.memory-mask-input { width: 100%; max-width: 320px; font-size: 20px; letter-spacing: .12em; text-transform: uppercase; }
+.memory-thread-list { display: grid; gap: 8px; margin-bottom: 14px; }
+.memory-thread-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); font-size: 12px; }
+.memory-report-box { width: 100%; min-height: 280px; resize: vertical; white-space: pre; overflow: auto; font-size: 11px; line-height: 1.55; }
+#memreportStatus { overflow-wrap: anywhere; }
+.inline-warn, .inline-danger, .inline-note { overflow-wrap: anywhere; }
+
+/* Readable mobile labels; swipe the rail instead of shrinking nine items. */
 @media (max-width: 859px) {
   .nav-items {
     display: flex;
@@ -1391,6 +1403,10 @@ html[data-live-blur="on"] .hero-desc { color: #e2e8f0; text-shadow: 0 1px 4px rg
   .hero-mode-bar { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; border-radius: 10px; }
   .hero-mode-btn { min-width: 0; padding: 8px 4px; font-size: 12px; }
   .stepper-row .btn-primary { margin-left: 0; }
+  .memory-profile-actions { flex-direction: column; }
+  .memory-profile-actions .btn { width: 100%; flex-basis: auto; }
+  .memory-thread-row { flex-direction: column; gap: 5px; }
+  .memory-report-box { min-height: 240px; font-size: 10px; }
 }
 @media (min-width: 860px) {
   .nav-items { display: flex; flex-direction: column; overflow: visible; }

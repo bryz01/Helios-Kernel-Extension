@@ -45,6 +45,7 @@
     gpu: ['GPU Voltage & OC', 'mtk_gpufreq_mt6789 · Mali-G57'],
     presets: ['CPU, GPU, EEM & Thermal Presets', 'All EEM banks · TTJ floor · import & export'],
     thermal: ['Thermal Control', 'ttj_floor_mc, ceilings & maintain daemon'],
+    memory: ['Memory & Reclaim', 'helioz_mm · kswapd affinity · read-only memreport'],
     network: ['Network, I/O & VM', 'TCP, qdisc, block scheduler & RAM'],
     settings: ['Settings', 'Appearance, boot guard & diagnostics']
   };
@@ -297,7 +298,7 @@
 
   function scopeForTab(tab) {
     if (tab === 'eem') return 'eem_fast';
-    if (tab === 'cpu' || tab === 'gpu' || tab === 'presets' || tab === 'thermal' || tab === 'network' || tab === 'settings') return tab;
+    if (tab === 'cpu' || tab === 'gpu' || tab === 'presets' || tab === 'thermal' || tab === 'memory' || tab === 'network' || tab === 'settings') return tab;
     return 'overview';
   }
 
@@ -310,6 +311,7 @@
     if (!next.network && prev.network) merged.network = prev.network;
     if (!next.vm && prev.vm) merged.vm = prev.vm;
     if (!next.helioz_limits && prev.helioz_limits) merged.helioz_limits = prev.helioz_limits;
+    if (!next.memory && prev.memory) merged.memory = prev.memory;
     if (next.eem && prev.eem) {
       merged.eem = Object.assign({}, prev.eem, next.eem);
       if (!next.eem.cur_volt_raw && prev.eem.cur_volt_raw) merged.eem.cur_volt_raw = prev.eem.cur_volt_raw;
@@ -373,7 +375,7 @@
     if (state.status) renderActiveTab(state.status);
     // Lazily fetch cached RAM-only scope when switching tabs (NEVER auto-triggers MCUPM IPI!)
     const sc = scopeForTab(tab);
-    if (sc === 'eem_fast' || sc === 'gpu' || sc === 'cpu' || sc === 'presets') {
+    if (sc === 'eem_fast' || sc === 'gpu' || sc === 'cpu' || sc === 'presets' || sc === 'memory') {
       const age = Date.now() - (state.lastScopeFetched[sc] || 0);
       if (age > 6000) refresh(true, false, sc);
     }
@@ -395,12 +397,29 @@
       // CRITICAL: on EEM tab use eem_fast so Apply Offset/Clamp does NOT add a 2nd 2000ms MCUPM IPI read!
       const scope = scopeForTab(state.tab);
       const { result: res, status } = await bridge.callWithStatus(scope, cmd, ...args);
+      const memoryCommand = ['set-helioz-mm', 'set-kswapd-cpus', 'restore-memory', 'reset-stock'].includes(cmd);
+      if (memoryCommand && res && res.message) $('memoryActionStatus').textContent = res.message;
+      // A completed write/profile/reset is authoritative, even on partial
+      // failure. Never let an older dirty select hide the actual readback.
+      if (memoryCommand && res) memoryUi.forceSync = true;
       if (res && res.ok) {
         // Full helioz_limits warnings stay beside the controls; a multi-line
         // kernel warning toast must not cover the next Apply button on mobile.
-        const successMessage = cmd === 'set-helioz-limits'
-          ? `${(res.target || 'helioz_limits').replace('helioz_limits.', '')} applied · runtime only; review the warnings in this card.`
-          : (res.message || `${cmd} applied`);
+        let successMessage = res.message || `${cmd} applied`;
+        if (cmd === 'set-helioz-limits') {
+          successMessage = `${(res.target || 'helioz_limits').replace('helioz_limits.', '')} applied · runtime only; review the warnings in this card.`;
+        } else if (cmd === 'set-helioz-mm') {
+          successMessage = `${(res.target || 'helioz_mm').replace('helioz_mm.', '')} applied · runtime only; review the Memory warnings below.`;
+        } else if (cmd === 'set-kswapd-cpus') {
+          successMessage = `kswapd mask ${res.applied || 'updated'} applied · runtime only until reboot; verify every thread below.`;
+        } else if (cmd === 'restore-memory') {
+          successMessage = `${args[0] === 'stock' ? 'Stock-kernel' : 'Helios'} Memory profile applied · runtime only; verify readback below.`;
+        } else if (cmd === 'reset-stock') {
+          const resetMessage = String(res.message || '');
+          if (resetMessage.includes('No Memory interfaces were present')) successMessage = 'Tuning reset · Memory interfaces absent; restoration skipped.';
+          else if (resetMessage.includes('unavailable Memory component(s) were skipped')) successMessage = 'Tuning reset · some Memory components skipped; verify Memory readback.';
+          else successMessage = 'Tuning reset · Memory readback verified at Helios Y/N/FF.';
+        }
         toast(successMessage, 'ok');
         state.dirtySliders.clear();
         if (status && status.ok) {
@@ -412,7 +431,8 @@
         // Read back the real state after a rejected write (notably a latched
         // boot-guard toggle), rather than leaving the checkbox visually armed.
         if (status && status.ok) applyStatus(status, scope);
-        toast((res && res.message) || `Failed: ${cmd}`, 'err');
+        if (memoryCommand) toast('Memory action failed; open Memory for the full result and verify readback.', 'err');
+        else toast((res && res.message) || `Failed: ${cmd}`, 'err');
       }
       return res;
     } finally {
@@ -461,6 +481,7 @@
     else if (state.tab === 'gpu') renderGpu(s);
     else if (state.tab === 'presets') renderPresets(s);
     else if (state.tab === 'thermal') renderThermal(s);
+    else if (state.tab === 'memory') renderMemoryStatus(s.memory);
     else if (state.tab === 'network') renderNetwork(s);
     else if (state.tab === 'settings') renderSettings(s);
   }
@@ -558,23 +579,27 @@
       $('battBar').innerHTML = '';
     }
 
-    // Feature Matrix
+    // Feature Matrix. Memory rows describe live runtime state, not persistence.
+    const mm = s.memory || {};
+    const affinityKnown = mm.kswapd_available === true && mm.kswapd_read_complete === true;
     const matrix = [
-      ['CPU OC (helioz_cpu_oc)', '/sys/module/helioz_cpu_oc/*', s.cpu_oc.available],
-      ['GPU OC & Voltage', '/sys/module/mtk_gpufreq_mt6789/*', s.gpu.available],
-      ['EEM Steps (cpuhvfs)', '/proc/eem/*', s.eem.available],
-      ['Thermal Floor (ttj)', 'thermal_interface/ttj_floor_mc', s.thermal.ttj_floor_available],
-      ['CPU SSRM Ceiling', 'cpufreq_limit/thermal_ceiling_mc', s.thermal.cpu_ceiling_available],
-      ['Built-in Limits under Load', 'helioz_limits/* (runtime only)', hl.available === true],
-      ['Storage I/O Queue', s.storage && s.storage.available ? `/sys/block/${s.storage.device}/queue` : '/sys/block/*/queue', !!(s.storage && s.storage.available)]
+      ['CPU OC (helioz_cpu_oc)', '/sys/module/helioz_cpu_oc/*', s.cpu_oc.available === true, s.cpu_oc.available === true, 'baseCpu'],
+      ['GPU OC & Voltage', '/sys/module/mtk_gpufreq_mt6789/*', s.gpu.available === true, s.gpu.available === true, 'baseGpu'],
+      ['EEM Steps (cpuhvfs)', '/proc/eem/*', s.eem.available === true, s.eem.available === true, 'baseEem'],
+      ['Thermal Floor (ttj)', 'thermal_interface/ttj_floor_mc', s.thermal.ttj_floor_available === true, s.thermal.ttj_floor_available === true, 'baseThermal'],
+      ['CPU SSRM Ceiling', 'cpufreq_limit/thermal_ceiling_mc', s.thermal.cpu_ceiling_available === true, s.thermal.cpu_ceiling_available === true, 'baseCpuLimit'],
+      ['Built-in Limits under Load', 'helioz_limits/* (runtime only)', hl.available === true, hl.available === true, 'baseLimits'],
+      ['Storage I/O Queue', s.storage && s.storage.available ? `/sys/block/${s.storage.device}/queue` : '/sys/block/*/queue', !!(s.storage && s.storage.available), !!(s.storage && s.storage.available), 'baseStorage'],
+      ['CMA swap-in (runtime)', 'helioz_mm/swapin_cma', mm.swapin_cma_available === true, mm.swapin_cma === 'Y', 'mmSwapin'],
+      ['Low-file dump (runtime)', 'helioz_mm/lowfile_dump', mm.lowfile_dump_available === true, mm.lowfile_dump === 'Y', 'mmLowfile'],
+      ['kswapd all-core FF (runtime)', 'taskset · per-thread readback', affinityKnown, mm.kswapd_mask === 'FF', 'kswapdHelios']
     ];
-    const activeCnt = matrix.filter((m) => m[2]).length;
-    $('matrixSummary').textContent = `${activeCnt}/${matrix.length} active`;
-    $('featureMatrix').innerHTML = matrix.map(([n, p, ok]) => `
-      <div class="matrix-row">
+    $('featureMatrix').innerHTML = matrix.map(([n, p, available, active, key]) => `
+      <div class="matrix-row" data-check="${esc(key)}" data-available="${available}" data-active="${Boolean(available && active)}">
         <div><strong>${esc(n)}</strong><span class="sub">${esc(p)}</span></div>
-        <span class="pill ${ok ? 'pill-emerald' : 'pill-muted'}">${ok ? 'Active' : 'Absent'}</span>
+        <span class="pill matrix-state ${available && active ? 'pill-emerald' : (available || key.startsWith('base') ? 'pill-muted' : 'pill-amber')}">${!available ? (key.startsWith('base') ? 'Absent' : 'Unavailable') : (active ? 'Active' : 'Off')}</span>
       </div>`).join('');
+    applyMemoryToMatrix();
 
     // Device & Memory Snapshot
     const loadStr = s.cpufreq && s.cpufreq.loadavg ? s.cpufreq.loadavg : '--';
@@ -1340,6 +1365,230 @@
     }
   }
 
+  const memoryUi = {
+    editing: { swapin_cma: false, lowfile_dump: false, kswapd: false },
+    last: null,
+    report: '',
+    generating: false,
+    forceSync: false
+  };
+
+  function memoryStatusLabel(ok, available, unavailableText = 'Unavailable', writable = true) {
+    if (!available) return unavailableText;
+    if (!writable) return 'Read-only';
+    return ok ? 'OK' : 'Read error';
+  }
+
+  function setPill(id, text, good, warn = false) {
+    const pill = $(id);
+    if (!pill) return;
+    pill.textContent = text;
+    pill.classList.toggle('pill-emerald', Boolean(good));
+    pill.classList.toggle('pill-amber', Boolean(warn));
+    pill.classList.toggle('pill-muted', !good && !warn);
+  }
+
+  function syncMemoryDirtyFlags() {
+    const m = memoryUi.last || {};
+    const canonicalMask = $('kswapdMaskInput').value.trim().replace(/^0x/i, '').replace(/^0+(?=[0-9a-fA-F])/, '').toUpperCase();
+    memoryUi.editing.swapin_cma = document.activeElement === $('mmSwapinSelect') || Boolean(m.swapin_cma_available && $('mmSwapinSelect').value !== m.swapin_cma);
+    memoryUi.editing.lowfile_dump = document.activeElement === $('mmLowfileSelect') || Boolean(m.lowfile_dump_available && $('mmLowfileSelect').value !== m.lowfile_dump);
+    memoryUi.editing.kswapd = document.activeElement === $('kswapdMaskInput') || Boolean(m.kswapd_mask && canonicalMask !== m.kswapd_mask);
+  }
+
+  function updateMatrixRow(key, available, active) {
+    const row = document.querySelector(`.matrix-row[data-check="${key}"]`);
+    if (!row) return;
+    row.dataset.available = String(Boolean(available));
+    row.dataset.active = String(Boolean(available && active));
+    const pill = row.querySelector('.matrix-state');
+    if (pill) {
+      pill.textContent = !available ? 'Unavailable' : (active ? 'Active' : 'Off');
+      pill.className = `pill matrix-state ${available && active ? 'pill-emerald' : (available ? 'pill-muted' : 'pill-amber')}`;
+    }
+  }
+
+  function applyMemoryToMatrix() {
+    const m = state.status.memory;
+    if (!m) return;
+    updateMatrixRow('mmSwapin', m.swapin_cma_available, m.swapin_cma === 'Y');
+    updateMatrixRow('mmLowfile', m.lowfile_dump_available, m.lowfile_dump === 'Y');
+    updateMatrixRow('kswapdHelios', m.kswapd_available && m.kswapd_read_complete, m.kswapd_mask === 'FF');
+    const rows = Array.from(document.querySelectorAll('#featureMatrix .matrix-row'));
+    const active = rows.filter((row) => row.dataset.available !== 'false' && row.dataset.active === 'true').length;
+    const unavailable = rows.filter((row) => row.dataset.available === 'false').length;
+    $('matrixSummary').textContent = `${active}/${rows.length} active${unavailable ? ` · ${unavailable} unavailable` : ''}`;
+  }
+
+  function renderMemoryStatus(m) {
+    if (!m) return;
+    memoryUi.last = m;
+    const forceSync = memoryUi.forceSync;
+    memoryUi.forceSync = false;
+    if (forceSync) {
+      memoryUi.editing.swapin_cma = false;
+      memoryUi.editing.lowfile_dump = false;
+      memoryUi.editing.kswapd = false;
+    } else {
+      syncMemoryDirtyFlags();
+    }
+    const swapAvailable = Boolean(m.swapin_cma_available);
+    const lowfileAvailable = Boolean(m.lowfile_dump_available);
+    const mmAvailable = Boolean(m.helioz_mm_available);
+    const affinityAvailable = Boolean(m.kswapd_available);
+    const affinityComplete = Boolean(m.kswapd_read_complete);
+    const maskAvailable = affinityAvailable && affinityComplete && Boolean(m.kswapd_mask);
+    const tasksetAvailable = Boolean(m.taskset_available);
+    const reportAvailable = Boolean(m.memreport_available);
+
+    $('memorySummary').innerHTML = [
+      ['Helios swapin_cma default', 'Y', 'Kernel change; new swap-in may use CMA'],
+      ['Stock swapin_cma default', m.stock_defaults ? m.stock_defaults.swapin_cma : 'N', 'Does not move existing CMA pages'],
+      ['Helios lowfile_dump default', 'N', 'Per-process reclaim dumping off'],
+      ['Stock lowfile_dump default', m.stock_defaults ? m.stock_defaults.lowfile_dump : 'Y', 'Can print every process during reclaim'],
+      ['Helios kswapd default', 'FF · CPUs 0-7', 'All eight cores; power/scheduling impact unverified'],
+      ['Stock kswapd default', '3F · CPUs 0-5', 'Six Cortex-A55 cores']
+    ].map(([label, value, note]) => `<div><span>${esc(label)}</span><strong>${esc(value)}</strong><p class="muted tiny">${esc(note)}</p></div>`).join('');
+
+    setPill('memoryAvailability', mmAvailable || affinityAvailable || reportAvailable ? 'Available interfaces shown' : 'No Memory interfaces', mmAvailable || affinityAvailable || reportAvailable);
+    $('memoryUnavailable').classList.toggle('hidden', mmAvailable);
+    setPill('heliozMmAvailability', mmAvailable ? (swapAvailable && lowfileAvailable ? '2 nodes found' : 'Partial interface') : 'helioz_mm absent', mmAvailable, mmAvailable && (!swapAvailable || !lowfileAvailable));
+    const swapValid = m.swapin_cma === 'Y' || m.swapin_cma === 'N';
+    const lowfileValid = m.lowfile_dump === 'Y' || m.lowfile_dump === 'N';
+    const swapWritable = m.swapin_cma_writable === true;
+    const lowfileWritable = m.lowfile_dump_writable === true;
+    setPill('mmSwapinState', memoryStatusLabel(swapValid, swapAvailable, 'Node absent', swapWritable), swapAvailable && swapWritable && swapValid, swapAvailable && (!swapWritable || !swapValid));
+    setPill('mmLowfileState', memoryStatusLabel(lowfileValid, lowfileAvailable, 'Node absent', lowfileWritable), lowfileAvailable && lowfileWritable && lowfileValid, lowfileAvailable && (!lowfileWritable || !lowfileValid));
+    $('mmSwapinSelect').disabled = !swapAvailable || !swapWritable;
+    $('mmLowfileSelect').disabled = !lowfileAvailable || !lowfileWritable;
+    document.querySelectorAll('[data-mm-flag]').forEach((button) => {
+      button.disabled = button.dataset.mmFlag === 'swapin_cma' ? (!swapAvailable || !swapWritable) : (!lowfileAvailable || !lowfileWritable);
+    });
+    if ((forceSync || !memoryUi.editing.swapin_cma) && swapAvailable) $('mmSwapinSelect').value = m.swapin_cma === 'N' ? 'N' : 'Y';
+    if ((forceSync || !memoryUi.editing.lowfile_dump) && lowfileAvailable) $('mmLowfileSelect').value = m.lowfile_dump === 'Y' ? 'Y' : 'N';
+
+    setPill('kswapdAvailability', !affinityAvailable ? 'kswapd not found' : (!affinityComplete ? 'Partial thread read' : (!tasksetAvailable ? 'Read-only · taskset absent' : 'Live affinity')), affinityAvailable && affinityComplete && tasksetAvailable, affinityAvailable && (!affinityComplete || !tasksetAvailable));
+    $('kswapdMaskInput').disabled = !affinityComplete || !tasksetAvailable;
+    $('btnApplyKswapd').disabled = !affinityComplete || !tasksetAvailable;
+    document.querySelectorAll('[data-kswapd-preset]').forEach((button) => { button.disabled = !affinityComplete || !tasksetAvailable; });
+    if ((forceSync || !memoryUi.editing.kswapd) && maskAvailable) $('kswapdMaskInput').value = m.kswapd_mask;
+    const threads = Array.isArray(m.kswapd_threads) ? m.kswapd_threads : [];
+    let threadMarkup = threads.length ? threads.map((thread) => `<div class="memory-thread-row"><span><strong>${esc(thread.name || 'kswapd')}</strong> <code>PID ${esc(thread.pid || '?')}</code></span><span>CPUs <strong>${esc(thread.cpus_allowed || 'unknown')}</strong></span><span>mask <code>${esc(thread.cpus_allowed_mask || '?')}</code></span></div>`).join('') : '<p class="muted small">No readable kswapd threads.</p>';
+    if (affinityAvailable && !affinityComplete) threadMarkup += '<p class="inline-warn">Only some kswapd threads could be read. Apply is disabled; no common mask is assumed. Verify every thread before retrying.</p>';
+    $('kswapdThreads').innerHTML = threadMarkup;
+
+    setPill('memreportAvailability', reportAvailable ? 'Read-only · explicit generation' : 'Script absent', reportAvailable);
+    $('btnGenerateMemreport').disabled = !reportAvailable || memoryUi.generating;
+    applyMemoryToMatrix();
+  }
+
+  async function applyMemoryFlag(flag) {
+    const select = flag === 'swapin_cma' ? $('mmSwapinSelect') : $('mmLowfileSelect');
+    await execAndRefresh('set-helioz-mm', flag, select.value);
+  }
+
+  async function applyKswapdMask() {
+    const raw = $('kswapdMaskInput').value.trim();
+    const res = await execAndRefresh('set-kswapd-cpus', raw);
+    if (res && res.ok) $('kswapdMaskInput').value = res.applied || raw;
+  }
+
+  async function restoreMemoryProfile(profile) {
+    const button = profile === 'helios' ? $('btnMemoryHelios') : $('btnMemoryStock');
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      await execAndRefresh('restore-memory', profile, 'required');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function generateMemreport() {
+    if (memoryUi.generating) return;
+    const m = memoryUi.last || state.status.memory || {};
+    if (!m.memreport_available) return toast('The bundled memreport script is unavailable.', 'err');
+    memoryUi.generating = true;
+    $('btnGenerateMemreport').disabled = true;
+    $('memreportStatus').textContent = 'Generating read-only report… this can take up to 60 seconds. No background collection started.';
+    try {
+      const res = await bridge.call('memreport');
+      if (!res.ok) {
+        $('memreportStatus').textContent = `Report failed: ${res.message || 'unknown error'}`;
+        toast('Report generation failed; see the report status for details.', 'err');
+        return;
+      }
+      memoryUi.report = String(res.report || '');
+      $('memreportBox').value = memoryUi.report;
+      $('memreportStatus').textContent = `Read-only report generated (${memoryUi.report.length.toLocaleString()} characters). ${res.privacy_warning || 'Review before sharing.'}`;
+      toast('Report generated · review before sharing.', 'ok');
+    } finally {
+      memoryUi.generating = false;
+      $('btnGenerateMemreport').disabled = !(memoryUi.last && memoryUi.last.memreport_available);
+    }
+  }
+
+  async function copyMemreport() {
+    const box = $('memreportBox');
+    if (!box.value) return toast('Generate a report before copying.', 'err');
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(box.value);
+      copied = true;
+    } catch (_) {
+      try { box.focus(); box.select(); copied = document.execCommand('copy'); } catch (__) { copied = false; }
+    }
+    toast(copied ? 'Report copied. Check that you intended to share its contents.' : 'Clipboard blocked; select the report and copy manually.', copied ? 'ok' : 'err');
+  }
+
+  function downloadMemreport() {
+    const box = $('memreportBox');
+    if (!box.value) return toast('Generate a report before downloading.', 'err');
+    try {
+      const blob = new Blob([box.value], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `helios-memreport-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast('Download requested. If WebView blocks it, use Copy report.', 'ok');
+    } catch (_) {
+      toast('Download is blocked in this WebView; use Copy report instead.', 'err');
+    }
+  }
+
+  function clearMemreport() {
+    memoryUi.report = '';
+    $('memreportBox').value = '';
+    $('memreportStatus').textContent = 'Report cleared from this page. No data was uploaded or shared.';
+    toast('Report cleared locally.', 'ok');
+  }
+
+  function bindMemoryEvents() {
+    const mmSwap = $('mmSwapinSelect'), mmLow = $('mmLowfileSelect'), kMask = $('kswapdMaskInput');
+    mmSwap.addEventListener('focus', () => { memoryUi.editing.swapin_cma = true; });
+    mmLow.addEventListener('focus', () => { memoryUi.editing.lowfile_dump = true; });
+    kMask.addEventListener('focus', () => { memoryUi.editing.kswapd = true; });
+    mmSwap.addEventListener('change', () => { memoryUi.editing.swapin_cma = true; });
+    mmLow.addEventListener('change', () => { memoryUi.editing.lowfile_dump = true; });
+    kMask.addEventListener('input', () => { memoryUi.editing.kswapd = true; });
+    document.querySelectorAll('[data-mm-flag]').forEach((button) => button.addEventListener('click', () => applyMemoryFlag(button.dataset.mmFlag)));
+    document.querySelectorAll('[data-kswapd-preset]').forEach((button) => button.addEventListener('click', () => {
+      kMask.value = button.dataset.kswapdPreset;
+      memoryUi.editing.kswapd = true;
+    }));
+    $('btnApplyKswapd').addEventListener('click', applyKswapdMask);
+    $('btnMemoryHelios').addEventListener('click', () => restoreMemoryProfile('helios'));
+    $('btnMemoryStock').addEventListener('click', () => restoreMemoryProfile('stock'));
+    $('btnGenerateMemreport').addEventListener('click', generateMemreport);
+    $('btnCopyMemreport').addEventListener('click', copyMemreport);
+    $('btnDownloadMemreport').addEventListener('click', downloadMemreport);
+    $('btnClearMemreport').addEventListener('click', clearMemreport);
+  }
+
   async function copyPresetJson() {
     const box = $('presetJsonBox');
     if (!box.value) return toast('There is no preset JSON to copy.', 'err');
@@ -1461,6 +1710,9 @@
     $('simToggleCpuLimit').addEventListener('change', (e) => { bridge.setSimFlags({ cpuLimitLoaded: e.target.checked }); refresh(true); });
     $('simToggleHeliozLimits').addEventListener('change', (e) => { bridge.setSimFlags({ heliozLimitsLoaded: e.target.checked }); refresh(true); });
     $('simToggleHeliozHeat').addEventListener('change', (e) => { bridge.setSimFlags({ heliozHeatAvailable: e.target.checked }); refresh(true); });
+    $('simToggleHeliozMm').addEventListener('change', (e) => { bridge.setSimFlags({ heliozMmLoaded: e.target.checked }); refresh(true, true); });
+    $('simToggleKswapd').addEventListener('change', (e) => { bridge.setSimFlags({ kswapdLoaded: e.target.checked }); refresh(true, true); });
+    bindMemoryEvents();
     $('btnClearBootGuardBanner').addEventListener('click', () => execAndRefresh('reset-boot-guard'));
 
     // Hero preset buttons & quick RAM drop

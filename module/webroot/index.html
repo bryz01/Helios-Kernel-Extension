@@ -21,7 +21,7 @@
   </div>
 
   <div class="app-shell">
-    <!-- Sidebar (desktop) / scrollable bottom navigation (mobile) -->
+    <!-- Sidebar (desktop) / scrollable bottom navigation (mobile), nine destinations -->
     <nav class="nav-rail" aria-label="Primary navigation">
       <div class="nav-brand">
         <img src="icon.svg" alt="Helios" class="brand-logo" width="34" height="34">
@@ -54,6 +54,10 @@
         <button class="nav-item" data-tab="thermal" aria-label="Thermal Control">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg>
           <span>Thermal</span>
+        </button>
+        <button class="nav-item" data-tab="memory" aria-label="Memory reclaim, kswapd and reports">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M1 15h4M19 9h4M19 15h4"/></svg>
+          <span>Memory</span>
         </button>
         <button class="nav-item" data-tab="network" aria-label="TCP, IO and VM">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
@@ -112,6 +116,14 @@
             <input type="checkbox" id="simToggleHeliozHeat" checked>
             <span>firmware heat</span>
           </label>
+          <label class="mini-toggle" title="Simulate the built-in helioz_mm interface">
+            <input type="checkbox" id="simToggleHeliozMm" checked>
+            <span>helioz_mm</span>
+          </label>
+          <label class="mini-toggle" title="Simulate kswapd thread availability">
+            <input type="checkbox" id="simToggleKswapd" checked>
+            <span>kswapd</span>
+          </label>
         </div>
       </div>
 
@@ -141,7 +153,7 @@
               <div class="hero-bottom-row">
                 <div class="hero-headline">
                   <h2 class="hero-title">Helios <span>Kernel Extension</span></h2>
-                  <p class="hero-desc" id="heroSubtitle">CPU, GPU, EEM, thermal and network controls for MT6789.</p>
+                  <p class="hero-desc" id="heroSubtitle">CPU, GPU, EEM, thermal, memory and network controls for MT6789.</p>
                 </div>
                 <div class="hero-mode-bar">
                   <button class="hero-mode-btn" data-preset="stock">Stock</button>
@@ -182,7 +194,7 @@
             <div class="card glass-tilt">
               <div class="card-head">
                 <h2>Kernel Interface Matrix</h2>
-                <span id="matrixSummary" class="pill pill-emerald">0/5 active</span>
+                <span id="matrixSummary" class="pill pill-emerald">0/10 active</span>
               </div>
               <div id="featureMatrix" class="matrix-list"></div>
             </div>
@@ -909,6 +921,116 @@
           </div>
         </section>
 
+        <!-- ================= MEMORY TAB ================= -->
+        <section id="tab-memory" class="tab-panel">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Memory &amp; Reclaim</h2>
+                <p class="muted small">Source-aligned with HeliosKernel Memory commit <code>0af6620</code>. Every write is explicit and <strong>runtime only</strong>; nothing here is saved, preset-applied, daemon-maintained, or boot-applied.</p>
+              </div>
+              <span id="memoryAvailability" class="pill pill-muted">Checking…</span>
+            </div>
+            <div id="memoryUnavailable" class="inline-note hidden">The built-in <code>helioz_mm</code> interface is absent. Independent kswapd affinity and the bundled read-only report may still be available.</div>
+            <div id="memorySummary" class="kv-grid mt-sm"></div>
+            <div class="stepper-row memory-profile-actions">
+              <button type="button" class="btn btn-sm btn-primary" id="btnMemoryHelios">Apply Helios Y / N / FF</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnMemoryStock">Apply stock N / Y / 3F</button>
+            </div>
+            <p id="memoryProfileNote" class="muted tiny">Settings global reset follows the <strong>Helios</strong> profile (Y/N/FF), not stock Android (N/Y/3F). Home’s Stock quick preset leaves Memory unchanged. Profile actions report partial availability or readback failure.</p>
+            <p id="memoryActionStatus" class="muted small" role="status">No Memory write attempted.</p>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Built-in Memory Switches</h2>
+                  <p class="muted small"><code>/sys/module/helioz_mm/parameters/</code> · each node is detected independently</p>
+                </div>
+                <span id="heliozMmAvailability" class="pill pill-muted">Checking…</span>
+              </div>
+              <div class="inline-warn"><strong>Swap-in CMA:</strong> Helios defaults to <code>Y</code>; stock Android uses <code>N</code>. With Y, swap-in may consume CMA pages. When a secure/reserved-area owner takes its area, more pages may need migration and that can take longer. Day-of-use impact is unverified. N does not move pages already in CMA.</div>
+              <div class="control-group">
+                <label class="control-label" for="mmSwapinSelect"><span>Allow swap-in from CMA (<code>swapin_cma</code>)</span></label>
+                <div class="inline-actions">
+                  <select id="mmSwapinSelect" class="select-input">
+                    <option value="Y" selected>Y — Helios default; allow CMA swap-in</option>
+                    <option value="N">N — stock kernel; avoid CMA for new swap-in</option>
+                  </select>
+                  <span id="mmSwapinState" class="pill pill-muted">--</span>
+                </div>
+                <button type="button" class="btn btn-sm btn-ghost" data-mm-flag="swapin_cma">Apply swapin_cma</button>
+              </div>
+              <div class="inline-danger"><strong>Low-file dump:</strong> Helios defaults to <code>N</code>; stock Android uses <code>Y</code>. With Y, a page cache below 300 MB can trigger memory-state output and <strong>one line per process</strong> during reclaim, at most once per 10 s. This adds overhead when memory is already tight. The panic dump is unchanged.</div>
+              <div class="control-group">
+                <label class="control-label" for="mmLowfileSelect"><span>Enable low-page-cache dump (<code>lowfile_dump</code>)</span></label>
+                <div class="inline-actions">
+                  <select id="mmLowfileSelect" class="select-input">
+                    <option value="N" selected>N — Helios default; dump off</option>
+                    <option value="Y">Y — stock kernel; per-process reclaim logging</option>
+                  </select>
+                  <span id="mmLowfileState" class="pill pill-muted">--</span>
+                </div>
+                <button type="button" class="btn btn-sm btn-ghost" data-mm-flag="lowfile_dump">Apply lowfile_dump</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>kswapd CPU Affinity</h2>
+                  <p class="muted small">Runtime <code>taskset</code> control; this does not change the kernel’s compiled <code>CONFIG_KSWAPD_CPU</code> default.</p>
+                </div>
+                <span id="kswapdAvailability" class="pill pill-muted">Checking…</span>
+              </div>
+              <div id="kswapdThreads" class="memory-thread-list"></div>
+              <div class="control-group">
+                <label class="control-label" for="kswapdMaskInput"><span>Hexadecimal CPU mask (CPUs 0–7)</span></label>
+                <input id="kswapdMaskInput" class="text-input mono memory-mask-input" type="text" value="FF" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="kswapdMaskHint">
+                <div class="stepper-row">
+                  <button type="button" class="btn btn-sm btn-ghost" data-kswapd-preset="FF">Helios FF · all 8</button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-kswapd-preset="3F">Stock 3F · A55 only</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="btnApplyKswapd">Apply mask</button>
+                </div>
+                <p id="kswapdMaskHint" class="muted tiny">Examples: <code>FF</code>, <code>0xFF</code>, <code>3F</code>, or a custom nonzero mask through <code>FF</code>. Readback must match on every kswapd thread. Changes last until reboot.</p>
+              </div>
+              <div class="inline-warn"><strong>Power / foreground latency:</strong> FF allows kswapd on all eight cores. It may share the two Cortex-A76 cores with foreground apps and increase power. Energy-aware scheduling and day-of-use benefits are not verified on this phone. 3F restores the stock-kernel A55-only mask.</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Read-only Memory Report</h2>
+                <p class="muted small">Bundled upstream <code>memreport.sh</code> version 1 from kernel commit <code>0af6620295c2cb6eace3066e40f8c89cf6f6c861</code>. Summarizes swap/zram, reclaim stalls, pressure, CMA, kswapd, slabs, largest apps, and kernel logs.</p>
+              </div>
+              <span id="memreportAvailability" class="pill pill-muted">Checking…</span>
+            </div>
+            <div class="inline-danger"><strong>Privacy:</strong> the report can contain app/package names, device properties, and recent low-memory-killer kills. It is generated only when you tap Generate. Review it before sharing; Clear removes it from this page.</div>
+            <div class="stepper-row mt-sm">
+              <button type="button" class="btn btn-sm btn-primary" id="btnGenerateMemreport">Generate report</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnDownloadMemreport">Download .txt</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnCopyMemreport">Copy report</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnClearMemreport">Clear</button>
+            </div>
+            <p id="memreportStatus" class="muted small" role="status">No report generated. Nothing is collected in the background.</p>
+            <textarea id="memreportBox" class="code-box textarea-box memory-report-box mt-sm" rows="16" readonly wrap="off" spellcheck="false" placeholder="Tap Generate report to run the read-only upstream script…"></textarea>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>What This Module Does Not Decide</h2>
+              <span class="pill pill-cyan">Kernel README limits</span>
+            </div>
+            <div class="info-list">
+              <div class="info-item"><strong>zram, RAM Plus &amp; app kills</strong><p>One UI chooses zram sizing and RAM Plus; Android <code>lmkd</code> chooses app kills. This module does not rewrite those policies. Compare reports after restart, an hour of use, and a day of use.</p></div>
+              <div class="info-item"><strong>Android VM policy</strong><p>The kernel README notes that One UI writes <code>vm.swappiness=145</code> and <code>vm.extra_free_kbytes=74940</code>. The existing Network/VM controls remain separate from these new Memory switches.</p></div>
+              <div class="info-item"><strong>Diagnostics, not a benchmark</strong><p>The new alloc-stall log fields for free/CMA memory and low-file messages are included when present in the report. No physical-device performance, power, or Android WebView validation is claimed.</p></div>
+            </div>
+          </div>
+        </section>
+
         <!-- ================= NETWORK / IO / VM TAB ================= -->
         <section id="tab-network" class="tab-panel">
           <div class="grid-2">
@@ -1118,8 +1240,9 @@
               <div class="stepper-row">
                 <button class="btn btn-sm btn-ghost" id="btnResetGuard">Reset Guard &amp; Disarm OC</button>
                 <button class="btn btn-sm btn-ghost" id="btnDisarmBoot">Disarm All Boot Apply</button>
-                <button class="btn btn-sm btn-danger" id="btnResetAllStock">Reset Everything to Stock</button>
+                <button class="btn btn-sm btn-danger" id="btnResetAllStock">Reset Tuning + Helios Memory</button>
               </div>
+              <p class="muted tiny mt-sm"><strong>Global reset:</strong> existing Memory controls are restored to Helios defaults <code>Y/N/FF</code>, not stock Android <code>N/Y/3F</code>. Home’s Stock quick preset leaves Memory unchanged. Memory values are never boot-applied.</p>
             </div>
 
             <div class="card">

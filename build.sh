@@ -10,7 +10,7 @@ VERSION="$(awk -F= '$1=="version"{print $2}' "$MOD_DIR/module.prop" | tr -d '\r'
 OUT_ZIP="$DIST_DIR/Helios-Kernel-Extension-${VERSION}.zip"
 
 echo "==> Validating shell & JS syntax..."
-for f in "$MOD_DIR/bin/heliosctl" "$MOD_DIR/customize.sh" "$MOD_DIR/service.sh" "$MOD_DIR/action.sh" "$MOD_DIR/uninstall.sh"; do
+for f in "$MOD_DIR/bin/heliosctl" "$MOD_DIR/bin/memreport.sh" "$MOD_DIR/customize.sh" "$MOD_DIR/service.sh" "$MOD_DIR/action.sh" "$MOD_DIR/uninstall.sh"; do
     sh -n "$f"
 done
 if command -v node >/dev/null 2>&1; then
@@ -25,7 +25,7 @@ echo "==> Building $OUT_ZIP..."
 mkdir -p "$DIST_DIR"
 rm -f "$OUT_ZIP"
 
-chmod 755 "$MOD_DIR/bin/heliosctl" "$MOD_DIR/customize.sh" "$MOD_DIR/service.sh" "$MOD_DIR/action.sh" "$MOD_DIR/uninstall.sh"
+chmod 755 "$MOD_DIR/bin/heliosctl" "$MOD_DIR/bin/memreport.sh" "$MOD_DIR/customize.sh" "$MOD_DIR/service.sh" "$MOD_DIR/action.sh" "$MOD_DIR/uninstall.sh"
 (
     cd "$MOD_DIR"
     zip -r -q -X "$OUT_ZIP" . -x '*.DS_Store' '*__MACOSX*'

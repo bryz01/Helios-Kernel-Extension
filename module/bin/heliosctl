@@ -20,6 +20,8 @@ GPU_SYS_CLOCK="${SYS_ROOT}/sys/kernel/gpu/gpu_clock"
 EEM_DIR="${SYS_ROOT}/proc/eem"
 CPULIMIT_DIR="${SYS_ROOT}/sys/module/cpufreq_limit/parameters"
 HELIOZ_LIMITS_DIR="${SYS_ROOT}/sys/module/helioz_limits/parameters"
+HELIOZ_MM_DIR="${SYS_ROOT}/sys/module/helioz_mm/parameters"
+PROC_DIR="${SYS_ROOT}/proc"
 THERM_MOD_DIR="${SYS_ROOT}/sys/module/thermal_interface/parameters"
 THERM_SYS_DIR="${SYS_ROOT}/sys/kernel/thermal"
 THERM_ZONE_DIR="${SYS_ROOT}/sys/class/thermal"
@@ -33,7 +35,19 @@ LOADAVG_FILE="${SYS_ROOT}/proc/loadavg"
 BATTERY_DIR="${SYS_ROOT}/sys/class/power_supply/battery"
 BLOCK_DIR="${SYS_ROOT}/sys/block"
 
+case "$0" in
+    */*) HELIOS_BIN_DIR="${0%/*}" ;;
+    *) HELIOS_BIN_DIR="/data/adb/modules/helios_kernel_ext/bin" ;;
+esac
+MEMREPORT_SCRIPT="${HELIOS_MEMREPORT_SCRIPT:-${HELIOS_BIN_DIR}/memreport.sh}"
+
 # --- HeliosKernel defaults ---
+HELIOS_MM_SWAPIN_CMA=Y
+HELIOS_MM_LOWFILE_DUMP=N
+HELIOS_KSWAPD_MASK=FF
+STOCK_MM_SWAPIN_CMA=N
+STOCK_MM_LOWFILE_DUMP=Y
+STOCK_KSWAPD_MASK=3F
 HELIOS_VM_SWAPPINESS=100
 HELIOS_VM_PAGE_CLUSTER=0
 HELIOS_VM_DIRTY_BG=5
@@ -850,6 +864,184 @@ emit_helioz_limits_json() {
     jkva status_raw "$_HLE_RAW"; _J="${_J}}"
 }
 
+# Normalize a taskset hexadecimal CPU mask for the eight-core A075F. Zero and
+# bits above CPU7 are rejected; taskset itself remains the final authority.
+normalize_cpu_mask() {
+    _NCM_RAW="$1"
+    case "$_NCM_RAW" in
+        0[xX]*) _NCM_RAW="${_NCM_RAW#??}" ;;
+    esac
+    case "$_NCM_RAW" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+    esac
+    while [ -n "${_NCM_RAW#0}" ] && [ "${_NCM_RAW#0}" != "$_NCM_RAW" ]; do
+        _NCM_RAW="${_NCM_RAW#0}"
+    done
+    case "$_NCM_RAW" in
+        *[1-9a-fA-F]*) ;;
+        *) return 1 ;;
+    esac
+    [ "${#_NCM_RAW}" -le 2 ] || return 1
+    printf '%s' "$_NCM_RAW" | tr 'a-f' 'A-F'
+}
+
+# Convert a kernel Cpus_allowed_list (for example 0-5, or 0,2,4-7) to the
+# same canonical hexadecimal representation used by normalize_cpu_mask.
+cpu_list_to_mask() {
+    _CLM_INPUT="$1"
+    case "$_CLM_INPUT" in
+        ''|,*|*,|*,,*|*[!0-9,-]*) return 1 ;;
+    esac
+    _CLM_MASK=0
+    _CLM_OLD_IFS="$IFS"
+    IFS=,
+    for _CLM_PART in $_CLM_INPUT; do
+        case "$_CLM_PART" in
+            *-*)
+                _CLM_START="${_CLM_PART%%-*}"
+                _CLM_END="${_CLM_PART#*-}"
+                case "$_CLM_END" in ''|*-*) return 1 ;; esac
+                ;;
+            *)
+                _CLM_START="$_CLM_PART"
+                _CLM_END="$_CLM_PART"
+                ;;
+        esac
+        is_uint "$_CLM_START" && is_uint "$_CLM_END" || return 1
+        [ "$_CLM_START" -le "$_CLM_END" ] && [ "$_CLM_END" -le 30 ] || return 1
+        _CLM_CPU="$_CLM_START"
+        while [ "$_CLM_CPU" -le "$_CLM_END" ]; do
+            _CLM_MASK=$(( _CLM_MASK | (1 << _CLM_CPU) ))
+            _CLM_CPU=$(( _CLM_CPU + 1 ))
+        done
+    done
+    IFS="$_CLM_OLD_IFS"
+    [ "$_CLM_MASK" -gt 0 ] || return 1
+    printf '%X' "$_CLM_MASK"
+}
+
+kswapd_pids() {
+    for _KP_COMM in "$PROC_DIR"/[0-9]*/comm; do
+        [ -r "$_KP_COMM" ] || continue
+        read_one_into _KP_NAME "$_KP_COMM" || continue
+        case "$_KP_NAME" in
+            kswapd[0-9]*)
+                _KP_SUFFIX="${_KP_NAME#kswapd}"
+                if is_uint "$_KP_SUFFIX"; then
+                    _KP_DIR="${_KP_COMM%/comm}"
+                    printf '%s\n' "${_KP_DIR##*/}"
+                fi
+                ;;
+        esac
+    done
+}
+
+taskset_path() {
+    # An explicitly supplied HELIOS_TASKSET is authoritative, including an
+    # empty value. This permits deterministic missing-tool/fault-injection tests.
+    if [ "${HELIOS_TASKSET+x}" = "x" ]; then
+        [ -n "$HELIOS_TASKSET" ] && [ -x "$HELIOS_TASKSET" ] || return 1
+        printf '%s' "$HELIOS_TASKSET"
+        return 0
+    fi
+    _TP_PATH="$(command -v taskset 2>/dev/null | head -n 1)"
+    if [ -z "$_TP_PATH" ] && [ -x /system/bin/taskset ]; then
+        _TP_PATH=/system/bin/taskset
+    fi
+    [ -n "$_TP_PATH" ] && [ -x "$_TP_PATH" ] || return 1
+    printf '%s' "$_TP_PATH"
+}
+
+read_kswapd_cpu_state() {
+    _KCS_PID="$1"
+    case "$_KCS_PID" in ''|*[!0-9]*) return 1 ;; esac
+    _KCS_DIR="$PROC_DIR/$_KCS_PID"
+    _KCS_STATUS="$_KCS_DIR/status"
+    [ -r "$_KCS_STATUS" ] || return 1
+    _KCS_CPUS="$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "$_KCS_STATUS" 2>/dev/null | head -n 1)"
+    [ -n "$_KCS_CPUS" ] || return 1
+    _KCS_MASK="$(cpu_list_to_mask "$_KCS_CPUS" 2>/dev/null)" || return 1
+    read_one_into _KCS_NAME "$_KCS_DIR/comm" || _KCS_NAME="kswapd$_KCS_PID"
+    read_one_into _KCS_CPUSET "$_KCS_DIR/cpuset" || _KCS_CPUSET=""
+    return 0
+}
+
+emit_memory_json() {
+    _EM_SWAP_AVAIL=false; _EM_SWAP=""; _EM_SWAP_W=false
+    _EM_LOW_AVAIL=false; _EM_LOW=""; _EM_LOW_W=false
+    if [ -r "$HELIOZ_MM_DIR/swapin_cma" ]; then
+        _EM_SWAP_AVAIL=true
+        [ -w "$HELIOZ_MM_DIR/swapin_cma" ] && _EM_SWAP_W=true
+        read_one_into _EM_SWAP "$HELIOZ_MM_DIR/swapin_cma" || true
+    fi
+    if [ -r "$HELIOZ_MM_DIR/lowfile_dump" ]; then
+        _EM_LOW_AVAIL=true
+        [ -w "$HELIOZ_MM_DIR/lowfile_dump" ] && _EM_LOW_W=true
+        read_one_into _EM_LOW "$HELIOZ_MM_DIR/lowfile_dump" || true
+    fi
+    _EM_MM_AVAIL=false
+    if [ "$_EM_SWAP_AVAIL" = true ] || [ "$_EM_LOW_AVAIL" = true ]; then
+        _EM_MM_AVAIL=true
+    fi
+
+    _EM_TASKSET_AVAIL=false
+    if _EM_TASKSET_PATH="$(taskset_path)"; then
+        _EM_TASKSET_AVAIL=true
+    fi
+    _EM_PIDS="$(kswapd_pids)"
+    _EM_PID_TOTAL=0
+    for _EM_PID in $_EM_PIDS; do _EM_PID_TOTAL=$(( _EM_PID_TOTAL + 1 )); done
+    _EM_READ_TOTAL=0
+    _EM_THREADS=""
+    _EM_COMMON_MASK=""
+    _EM_COMMON_CPUS=""
+    _EM_MASK_MIXED=0
+    _EM_CPUS_MIXED=0
+    for _EM_PID in $_EM_PIDS; do
+        if read_kswapd_cpu_state "$_EM_PID"; then
+            _EM_READ_TOTAL=$(( _EM_READ_TOTAL + 1 ))
+            if [ "$_EM_READ_TOTAL" -eq 1 ]; then
+                _EM_COMMON_MASK="$_KCS_MASK"
+                _EM_COMMON_CPUS="$_KCS_CPUS"
+            else
+                [ "$_KCS_MASK" = "$_EM_COMMON_MASK" ] || _EM_MASK_MIXED=1
+                [ "$_KCS_CPUS" = "$_EM_COMMON_CPUS" ] || _EM_CPUS_MIXED=1
+            fi
+            [ -z "$_EM_THREADS" ] || _EM_THREADS="${_EM_THREADS},"
+            _EM_THREAD="{\"pid\":\"$_KCS_PID\",\"name\":$(json_str "$_KCS_NAME"),\"cpus_allowed\":$(json_str "$_KCS_CPUS"),\"cpus_allowed_mask\":$(json_str "$_KCS_MASK"),\"cpuset\":$(json_str "$_KCS_CPUSET")}"
+            _EM_THREADS="${_EM_THREADS}${_EM_THREAD}"
+        fi
+    done
+    [ "$_EM_MASK_MIXED" -eq 0 ] || _EM_COMMON_MASK=""
+    [ "$_EM_CPUS_MIXED" -eq 0 ] || _EM_COMMON_CPUS=""
+    _EM_KS_AVAIL=false; _EM_KS_COMPLETE=false
+    if [ "$_EM_READ_TOTAL" -gt 0 ]; then _EM_KS_AVAIL=true; fi
+    if [ "$_EM_PID_TOTAL" -gt 0 ] && [ "$_EM_READ_TOTAL" -eq "$_EM_PID_TOTAL" ]; then
+        _EM_KS_COMPLETE=true
+    fi
+    _EM_MEMREPORT_AVAIL=false
+    [ -r "$MEMREPORT_SCRIPT" ] && _EM_MEMREPORT_AVAIL=true
+    _EM_ANY=false
+    if [ "$_EM_MM_AVAIL" = true ] || [ "$_EM_KS_AVAIL" = true ] || [ "$_EM_MEMREPORT_AVAIL" = true ]; then
+        _EM_ANY=true
+    fi
+
+    _J="${_J}{\"available\":${_EM_ANY},\"helioz_mm_available\":${_EM_MM_AVAIL},\"swapin_cma_available\":${_EM_SWAP_AVAIL},"
+    jkva swapin_cma "$_EM_SWAP"; _J="${_J},\"swapin_cma_writable\":${_EM_SWAP_W},\"lowfile_dump_available\":${_EM_LOW_AVAIL},"
+    jkva lowfile_dump "$_EM_LOW"; _J="${_J},\"lowfile_dump_writable\":${_EM_LOW_W},\"kswapd_available\":${_EM_KS_AVAIL},\"kswapd_read_complete\":${_EM_KS_COMPLETE},\"taskset_available\":${_EM_TASKSET_AVAIL},"
+    jkva kswapd_mask "$_EM_COMMON_MASK"; _J="${_J},"
+    jkva kswapd_cpus_allowed "$_EM_COMMON_CPUS"
+    _J="${_J},\"kswapd_threads\":[${_EM_THREADS}],\"memreport_available\":${_EM_MEMREPORT_AVAIL},\"defaults\":{"
+    jkva swapin_cma "$HELIOS_MM_SWAPIN_CMA"; _J="${_J},"
+    jkva lowfile_dump "$HELIOS_MM_LOWFILE_DUMP"; _J="${_J},"
+    jkva kswapd_mask "$HELIOS_KSWAPD_MASK"
+    _J="${_J}},\"stock_defaults\":{"
+    jkva swapin_cma "$STOCK_MM_SWAPIN_CMA"; _J="${_J},"
+    jkva lowfile_dump "$STOCK_MM_LOWFILE_DUMP"; _J="${_J},"
+    jkva kswapd_mask "$STOCK_KSWAPD_MASK"
+    _J="${_J}}}"
+}
+
 emit_network_json() {
     read_one_into _cc "$NET_IPV4_DIR/tcp_congestion_control" || true
     read_one_into _avail_cc "$NET_IPV4_DIR/tcp_available_congestion_control" || true
@@ -1132,6 +1324,16 @@ build_status_json() {
             ;;
     esac
     case "$_scope" in
+        overview|memory|full)
+            _J="${_J},\"memory\":"
+            emit_memory_json
+            ;;
+        *)
+            _J="${_J},\"memory\":null"
+            ;;
+    esac
+    now_cs; _t_memory=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
+    case "$_scope" in
         overview|full)
             _J="${_J},\"battery\":"
             emit_battery_json
@@ -1142,7 +1344,7 @@ build_status_json() {
     esac
     now_cs; _t_batt=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
     case "$_scope" in
-        overview|network|full)
+        overview|network|memory|full)
             _J="${_J},\"storage\":"
             emit_storage_json
             ;;
@@ -1152,7 +1354,7 @@ build_status_json() {
     esac
     now_cs; _t_stor=$(( (_NOW_CS - _t_prev) * 10 )); _t_prev=$_NOW_CS
     case "$_scope" in
-        overview|network|full)
+        overview|network|memory|full)
             _J="${_J},\"network\":"
             emit_network_json
             _J="${_J},\"vm\":"
@@ -1166,7 +1368,7 @@ build_status_json() {
     _J="${_J},\"config\":"
     emit_config_json
     now_cs; _t_total=$(( (_NOW_CS - _t_start) * 10 ))
-    _J="${_J},\"timings_ms\":{\"dev\":${_t_dev},\"cpu_oc\":${_t_cpu_oc},\"cpufreq\":${_t_cpufreq},\"eem\":${_t_eem},\"gpu\":${_t_gpu},\"thermal\":${_t_therm},\"battery\":${_t_batt},\"storage\":${_t_stor},\"net_vm\":${_t_netvm},\"total\":${_t_total}}}"
+    _J="${_J},\"timings_ms\":{\"dev\":${_t_dev},\"cpu_oc\":${_t_cpu_oc},\"cpufreq\":${_t_cpufreq},\"eem\":${_t_eem},\"gpu\":${_t_gpu},\"thermal\":${_t_therm},\"memory\":${_t_memory},\"battery\":${_t_batt},\"storage\":${_t_stor},\"net_vm\":${_t_netvm},\"total\":${_t_total}}}"
 }
 
 cmd_status() {
@@ -1450,6 +1652,238 @@ cmd_set_helioz_limits() {
         write_json_result false "helioz_limits.$_HLP_PARAM" "$_HLP_VAL" "$(read_one "$_HLP_PATH" 2>/dev/null || true)" "$_HLP_RC" "$(decode_kernel_err helioz_limits "$LAST_ERR")"
         return 1
     fi
+}
+
+cmd_memory_status() {
+    _J='{"ok":true,"target":"memory","memory":'
+    emit_memory_json
+    _J="${_J}}"
+    out_line "$_J"
+}
+
+cmd_set_helioz_mm() {
+    if [ "$#" -ne 2 ]; then
+        write_json_result false "helioz_mm" "${1:-}" "" 22 "Expected: set-helioz-mm swapin_cma|lowfile_dump Y|N."
+        return 1
+    fi
+    _HMM_PARAM="$1"
+    _HMM_VAL="$2"
+    case "$_HMM_PARAM" in
+        swapin_cma|lowfile_dump) ;;
+        *)
+            write_json_result false "helioz_mm.$_HMM_PARAM" "$_HMM_VAL" "" 22 "Unknown helioz_mm parameter (swapin_cma|lowfile_dump)."
+            return 1
+            ;;
+    esac
+    case "$_HMM_VAL" in
+        Y|y|1|true) _HMM_VAL=Y ;;
+        N|n|0|false) _HMM_VAL=N ;;
+        *)
+            write_json_result false "helioz_mm.$_HMM_PARAM" "$_HMM_VAL" "" 22 "Expected Y or N."
+            return 1
+            ;;
+    esac
+    _HMM_PATH="$HELIOZ_MM_DIR/$_HMM_PARAM"
+    if [ ! -e "$_HMM_PATH" ]; then
+        write_json_result false "helioz_mm.$_HMM_PARAM" "$_HMM_VAL" "" 127 "Built-in helioz_mm parameter is unavailable: $_HMM_PATH"
+        return 1
+    fi
+    if [ ! -w "$_HMM_PATH" ]; then
+        write_json_result false "helioz_mm.$_HMM_PARAM" "$_HMM_VAL" "" 13 "Parameter is not writable: $_HMM_PATH"
+        return 1
+    fi
+    if write_node "$_HMM_PATH" "$_HMM_VAL"; then
+        if ! _HMM_APPLIED="$(read_one "$_HMM_PATH" 2>/dev/null)"; then
+            write_json_result false "helioz_mm.$_HMM_PARAM" "$_HMM_VAL" "" 1 "Kernel write succeeded but readback failed; verify the Memory parameter before retrying."
+            return 1
+        fi
+        if [ "$_HMM_APPLIED" != "$_HMM_VAL" ]; then
+            write_json_result false "helioz_mm.$_HMM_PARAM" "$_HMM_VAL" "$_HMM_APPLIED" 1 "Kernel readback differs from the requested helioz_mm value; verify Memory status."
+            return 1
+        fi
+        _HMM_NOTICE="Runtime only; not saved or re-applied at boot."
+        if [ "$_HMM_PARAM" = swapin_cma ]; then
+            if [ "$_HMM_VAL" = Y ]; then
+                _HMM_NOTICE="${_HMM_NOTICE} Swap-in may use CMA pages (Helios default). When a reserved-area owner takes its pages, more migration can take longer; day-of-use impact is unverified."
+            else
+                _HMM_NOTICE="${_HMM_NOTICE} Stock-kernel behavior: new swap-in pages avoid CMA. Pages already there remain until reclaimed or moved."
+            fi
+        else
+            if [ "$_HMM_VAL" = Y ]; then
+                _HMM_NOTICE="${_HMM_NOTICE} Stock-kernel behavior: below a 300 MB page cache, memory state and one line per process may be printed during reclaim at most once per 10 s, adding overhead when memory is already tight."
+            else
+                _HMM_NOTICE="${_HMM_NOTICE} Helios default: low-page-cache dumps are off; the kernel-panic dump is unchanged."
+            fi
+        fi
+        write_json_result true "helioz_mm.$_HMM_PARAM" "$_HMM_VAL" "$_HMM_APPLIED" 0 "$_HMM_NOTICE"
+        return 0
+    else
+        _HMM_RC=$?
+        write_json_result false "helioz_mm.$_HMM_PARAM" "$_HMM_VAL" "$(read_one "$_HMM_PATH" 2>/dev/null || true)" "$_HMM_RC" "$(decode_kernel_err helioz_mm "$LAST_ERR")"
+        return 1
+    fi
+}
+
+cmd_set_kswapd_cpus() {
+    if [ "$#" -ne 1 ]; then
+        write_json_result false "kswapd" "${1:-}" "" 22 "Expected one hexadecimal CPU mask: 3F (stock A55 cores) or FF (Helios all eight cores)."
+        return 1
+    fi
+    if ! _KS_MASK="$(normalize_cpu_mask "$1")"; then
+        write_json_result false "kswapd" "$1" "" 22 "Must be a nonzero hexadecimal mask from 1 through FF for CPUs 0..7 (for example 3F or 0xFF)."
+        return 1
+    fi
+    if ! _KS_TASKSET="$(taskset_path)"; then
+        write_json_result false "kswapd" "$_KS_MASK" "" 127 "taskset is unavailable; kswapd affinity was not changed."
+        return 1
+    fi
+    _KS_PIDS="$(kswapd_pids)"
+    if [ -z "$_KS_PIDS" ]; then
+        write_json_result false "kswapd" "$_KS_MASK" "" 127 "No readable kswapd thread was found; affinity was not changed."
+        return 1
+    fi
+    _KS_TOTAL=0
+    for _KS_PID in $_KS_PIDS; do
+        _KS_TOTAL=$(( _KS_TOTAL + 1 ))
+        if ! read_kswapd_cpu_state "$_KS_PID"; then
+            write_json_result false "kswapd.$_KS_PID" "$_KS_MASK" "" 13 "Could not read this kswapd thread's current affinity; no affinity writes were attempted."
+            return 1
+        fi
+    done
+
+    _KS_CHANGED=0
+    for _KS_PID in $_KS_PIDS; do
+        if _KS_OUTPUT="$("$_KS_TASKSET" -p "$_KS_MASK" "$_KS_PID" 2>&1)"; then
+            _KCS_MASK=""
+            if ! read_kswapd_cpu_state "$_KS_PID"; then
+                write_json_result false "kswapd.$_KS_PID" "$_KS_MASK" "" 1 "taskset returned success but affinity readback failed; $_KS_CHANGED earlier thread(s) may already have changed; the current thread may also have changed. Verify every kswapd thread."
+                return 1
+            fi
+            if [ "$_KCS_MASK" != "$_KS_MASK" ]; then
+                write_json_result false "kswapd.$_KS_PID" "$_KS_MASK" "$_KCS_MASK" 1 "Affinity readback is $_KCS_MASK, not requested $_KS_MASK (allowed CPUs: $_KCS_CPUS); $_KS_CHANGED earlier thread(s) may already have changed; the current thread may also have changed. Verify every kswapd thread."
+                return 1
+            fi
+            _KS_CHANGED=$(( _KS_CHANGED + 1 ))
+        else
+            _KS_RC=$?
+            _KCS_MASK=""
+            read_kswapd_cpu_state "$_KS_PID" 2>/dev/null || true
+            write_json_result false "kswapd.$_KS_PID" "$_KS_MASK" "$_KCS_MASK" "$_KS_RC" "taskset failed for PID $_KS_PID: $_KS_OUTPUT $_KS_CHANGED earlier thread(s) may already have changed; the current thread may also have changed. Verify every kswapd thread."
+            return 1
+        fi
+    done
+
+    _KS_NOTICE="Runtime only until reboot; not saved or re-applied at boot. Updated $_KS_CHANGED kswapd thread(s) to mask $_KS_MASK."
+    case "$_KS_MASK" in
+        FF)
+            _KS_NOTICE="${_KS_NOTICE} Helios default: all eight cores. kswapd may share Cortex-A76 cores with foreground apps and increase power; scheduling and day-of-use impact are unverified."
+            ;;
+        3F)
+            _KS_NOTICE="${_KS_NOTICE} Stock-kernel mask: six Cortex-A55 cores (CPUs 0..5)."
+            ;;
+        [4-9A-F][0-9A-F])
+            _KS_NOTICE="${_KS_NOTICE} This mask includes Cortex-A76 CPUs 6..7; kswapd may share fast cores with foreground apps and increase power."
+            ;;
+    esac
+    write_json_result true "kswapd" "$_KS_MASK" "$_KS_MASK" 0 "$_KS_NOTICE"
+}
+
+cmd_restore_memory() {
+    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+        write_json_result false "memory" "${1:-}" "" 22 "Expected: restore-memory helios|stock [required|optional]."
+        return 1
+    fi
+    _RM_PROFILE="$1"
+    _RM_MODE="${2:-required}"
+    case "$_RM_PROFILE" in
+        helios)
+            _RM_SWAP="$HELIOS_MM_SWAPIN_CMA"; _RM_LOW="$HELIOS_MM_LOWFILE_DUMP"; _RM_MASK="$HELIOS_KSWAPD_MASK"
+            _RM_LABEL="Helios Memory defaults"
+            ;;
+        stock)
+            _RM_SWAP="$STOCK_MM_SWAPIN_CMA"; _RM_LOW="$STOCK_MM_LOWFILE_DUMP"; _RM_MASK="$STOCK_KSWAPD_MASK"
+            _RM_LABEL="stock-kernel Memory behavior"
+            ;;
+        *)
+            write_json_result false "memory" "$_RM_PROFILE" "" 22 "Expected: restore-memory helios|stock [required|optional]."
+            return 1
+            ;;
+    esac
+    case "$_RM_MODE" in
+        required|optional) ;;
+        *)
+            write_json_result false "memory.$_RM_PROFILE" "$_RM_MODE" "" 22 "Restore mode must be required or optional."
+            return 1
+            ;;
+    esac
+    _RM_FAILED=0; _RM_MISSING=0; _RM_ATTEMPTED=0
+    for _RM_PARAM in swapin_cma lowfile_dump; do
+        if [ "$_RM_PARAM" = swapin_cma ]; then _RM_VALUE="$_RM_SWAP"; else _RM_VALUE="$_RM_LOW"; fi
+        if [ -e "$HELIOZ_MM_DIR/$_RM_PARAM" ]; then
+            _RM_ATTEMPTED=$(( _RM_ATTEMPTED + 1 ))
+            if ! cmd_set_helioz_mm "$_RM_PARAM" "$_RM_VALUE" >/dev/null 2>&1; then
+                _RM_FAILED=$(( _RM_FAILED + 1 ))
+            fi
+        else
+            _RM_MISSING=$(( _RM_MISSING + 1 ))
+        fi
+    done
+    if [ -n "$(kswapd_pids)" ]; then
+        _RM_ATTEMPTED=$(( _RM_ATTEMPTED + 1 ))
+        if ! cmd_set_kswapd_cpus "$_RM_MASK" >/dev/null 2>&1; then
+            _RM_FAILED=$(( _RM_FAILED + 1 ))
+        fi
+    else
+        _RM_MISSING=$(( _RM_MISSING + 1 ))
+    fi
+    if [ "$_RM_MODE" = required ]; then
+        _RM_FAILED=$(( _RM_FAILED + _RM_MISSING ))
+    fi
+    if [ "$_RM_ATTEMPTED" -eq 0 ]; then
+        if [ "$_RM_MODE" = optional ]; then
+            write_json_result true "memory.$_RM_PROFILE" "$_RM_SWAP/$_RM_LOW/$_RM_MASK" "skipped" 0 "No optional Memory controls are present; skipped without changing other tuning."
+            return 0
+        fi
+        write_json_result false "memory.$_RM_PROFILE" "$_RM_SWAP/$_RM_LOW/$_RM_MASK" "" 127 "No Memory controls are available; nothing was changed."
+        return 1
+    fi
+    if [ "$_RM_FAILED" -ne 0 ]; then
+        write_json_result false "memory.$_RM_PROFILE" "$_RM_SWAP/$_RM_LOW/$_RM_MASK" "" 1 "$_RM_FAILED of 3 Memory components failed or were unavailable ($_RM_MISSING absent). Available writes were attempted; verify every value in Memory status. Nothing was saved."
+        return 1
+    fi
+    if [ "$_RM_PROFILE" = helios ]; then
+        _RM_NOTICE="Applied Helios Memory defaults: swapin_cma=Y, lowfile_dump=N, kswapd=FF. Runtime only; CMA migration and fast-core power/scheduling effects are unverified."
+    else
+        _RM_NOTICE="Applied stock-kernel Memory behavior: swapin_cma=N, lowfile_dump=Y, kswapd=3F. Runtime only; lowfile_dump=Y can print memory and every process during reclaim."
+    fi
+    if [ "$_RM_MISSING" -ne 0 ]; then
+        _RM_NOTICE="${_RM_NOTICE} $_RM_MISSING unavailable component(s) were skipped."
+    fi
+    write_json_result true "memory.$_RM_PROFILE" "$_RM_SWAP/$_RM_LOW/$_RM_MASK" "$_RM_SWAP/$_RM_LOW/$_RM_MASK" 0 "$_RM_NOTICE"
+}
+
+cmd_memreport() {
+    if [ ! -r "$MEMREPORT_SCRIPT" ]; then
+        write_json_result false "memreport" "" "" 127 "Bundled read-only memreport.sh is unavailable: $MEMREPORT_SCRIPT"
+        return 1
+    fi
+    if [ -x /system/bin/sh ]; then _MR_SH=/system/bin/sh; else _MR_SH=sh; fi
+    if [ -n "$SYS_ROOT" ]; then
+        _MR_REPORT="$(MEMREPORT_ROOT="$SYS_ROOT" "$_MR_SH" "$MEMREPORT_SCRIPT")"
+    else
+        _MR_REPORT="$("$_MR_SH" "$MEMREPORT_SCRIPT")"
+    fi
+    _MR_RC=$?
+    if [ "$_MR_RC" -ne 0 ]; then
+        write_json_result false "memreport" "" "" "$_MR_RC" "Read-only memreport.sh failed with status $_MR_RC; no settings were changed."
+        return 1
+    fi
+    _J='{"ok":true,"target":"memreport","read_only":true,'
+    jkva privacy_warning "Contains app/package names, device properties, and recent low-memory-killer kills. Review before sharing."
+    _J="${_J},"
+    jkva report "$_MR_REPORT"
+    _J="${_J}}"
+    out_line "$_J"
 }
 
 cmd_set_thermal() {
@@ -1800,6 +2234,10 @@ ttj_mc: $(read_one "$HELIOZ_LIMITS_DIR/ttj_mc" 2>/dev/null || printf 'N/A')
 hold_budget: $(read_one "$HELIOZ_LIMITS_DIR/hold_budget" 2>/dev/null || printf 'N/A')
 freq_limits: $(read_one "$HELIOZ_LIMITS_DIR/freq_limits" 2>/dev/null || printf 'N/A')
 status: $(read_raw "$HELIOZ_LIMITS_DIR/status" 2>/dev/null || printf 'N/A')
+--- Memory (runtime only; full app-private report requires explicit memreport) ---
+swapin_cma: $(read_one "$HELIOZ_MM_DIR/swapin_cma" 2>/dev/null || printf 'N/A')
+lowfile_dump: $(read_one "$HELIOZ_MM_DIR/lowfile_dump" 2>/dev/null || printf 'N/A')
+kswapd affinity: $(for _p in $(kswapd_pids); do if read_kswapd_cpu_state "$_p"; then printf 'pid=%s cpus=%s mask=%s; ' "$_p" "$_KCS_CPUS" "$_KCS_MASK"; fi; done)
 --- /sys/kernel/thermal/{cpu_info,is_cpu_limit,ttj} ---
 cpu_info: $(read_one "$THERM_SYS_DIR/cpu_info" 2>/dev/null || printf 'N/A')
 is_cpu_limit: $(read_one "$THERM_SYS_DIR/is_cpu_limit" 2>/dev/null || printf 'N/A')
@@ -1820,9 +2258,9 @@ $(read_raw "$GPU_PROC_DIR/gpufreq_status" 2>/dev/null || printf 'N/A')
 
 cmd_dmesg_filter() {
     if [ -n "$SYS_ROOT" ] && [ -r "${SYS_ROOT}/dmesg" ]; then
-        _out="$(grep -iE 'helioz|gpufreq|eem|thermal_ttj|ssrm|cpuhvfs' "${SYS_ROOT}/dmesg" 2>/dev/null | tail -n 50 || true)"
+        _out="$(grep -iE 'helioz|gpufreq|eem|thermal_ttj|ssrm|cpuhvfs|alloc stall|low file detected|cma:.*alloc failed' "${SYS_ROOT}/dmesg" 2>/dev/null | tail -n 50 || true)"
     elif command -v dmesg >/dev/null 2>&1; then
-        _out="$(dmesg 2>/dev/null | grep -iE 'helioz|gpufreq|eem|thermal_ttj|ssrm|cpuhvfs' | tail -n 50 || true)"
+        _out="$(dmesg 2>/dev/null | grep -iE 'helioz|gpufreq|eem|thermal_ttj|ssrm|cpuhvfs|alloc stall|low file detected|cma:.*alloc failed' | tail -n 50 || true)"
     else
         _out="dmesg unavailable."
     fi
@@ -1875,6 +2313,8 @@ cmd_restore_vm_defaults() {
 
 cmd_reset_all_stock() {
     stop_daemon >/dev/null 2>&1 || true
+    _RESET_MODE="${1:-helios-memory}"
+    case "$_RESET_MODE" in helios-memory|preserve-memory) ;; *) return 1 ;; esac
     [ -w "$CPU_OC_DIR/little_khz" ] && printf '0\n' > "$CPU_OC_DIR/little_khz" 2>/dev/null || true
     [ -w "$CPU_OC_DIR/big_khz" ] && printf '0\n' > "$CPU_OC_DIR/big_khz" 2>/dev/null || true
     [ -w "$CPU_OC_DIR/little_uv" ] && printf '0\n' > "$CPU_OC_DIR/little_uv" 2>/dev/null || true
@@ -1904,6 +2344,19 @@ cmd_reset_all_stock() {
     if [ -e "$HELIOZ_LIMITS_DIR/freq_limits" ]; then
         if [ ! -w "$HELIOZ_LIMITS_DIR/freq_limits" ] || ! printf 'Y\n' > "$HELIOZ_LIMITS_DIR/freq_limits" 2>/dev/null; then _HL_RESET_FAILED=1; fi
     fi
+    _MEM_RESET_FAILED=0; _MEM_RESET_SKIPPED=0; _MEM_RESET_ATTEMPTED=0
+    if [ "$_RESET_MODE" = helios-memory ]; then
+        # User-selected global reset semantics: Helios defaults Y/N/FF, which
+        # deliberately differ from stock Android's N/Y/3F. Missing optional
+        # interfaces are skipped and reported; existing components must read
+        # back correctly or the whole reset returns a partial-failure error.
+        if cmd_restore_memory helios optional >/dev/null 2>&1; then
+            _MEM_RESET_SKIPPED="${_RM_MISSING:-0}"
+            _MEM_RESET_ATTEMPTED="${_RM_ATTEMPTED:-0}"
+        else
+            _MEM_RESET_FAILED=1
+        fi
+    fi
     cfg_set apply_oc_on_boot 0
     cfg_set thermal_maintain_enabled 0
     cfg_set cpu_little_khz 0; cfg_set cpu_big_khz 0; cfg_set cpu_little_uv 0; cfg_set cpu_big_uv 0; cfg_set cpu_oc_check Y
@@ -1913,11 +2366,25 @@ cmd_reset_all_stock() {
     done
     cfg_set gpu_volt_steps 0; cfg_set gpu_oc_khz 0; cfg_set gpu_oc_uv 0
     cfg_set ttj_floor_mc 0; cfg_set gpu_thermal_ceiling_mc 0; cfg_set cpu_thermal_ceiling_mc 0
-    if [ "$_HL_RESET_FAILED" -ne 0 ]; then
-        write_json_result false "reset_all_stock.helioz_limits" "0/Y/Y" "" 1 "Some existing helioz_limits nodes could not be restored to ttj_mc=0, hold_budget=Y, freq_limits=Y; verify every node and raw status."
+    if [ "$_HL_RESET_FAILED" -ne 0 ] || [ "$_MEM_RESET_FAILED" -ne 0 ]; then
+        _RESET_ERROR="Reset completed only partially; verify all live nodes."
+        [ "$_HL_RESET_FAILED" -eq 0 ] || _RESET_ERROR="${_RESET_ERROR} helioz_limits could not be restored to 0/Y/Y."
+        [ "$_MEM_RESET_FAILED" -eq 0 ] || _RESET_ERROR="${_RESET_ERROR} Memory could not be restored to Helios defaults Y/N/FF."
+        write_json_result false "reset_all_stock" "stock" "" 1 "$_RESET_ERROR"
         return 1
     fi
-    write_json_result true "reset_all_stock" "stock" "stock" 0 "CPU/GPU/EEM/module thermal nodes reset to 0; existing helioz_limits nodes reset to ttj_mc=0, hold_budget=Y, freq_limits=Y."
+    _RESET_NOTICE="CPU/GPU/EEM/module thermal nodes reset to 0; existing helioz_limits nodes reset to ttj_mc=0, hold_budget=Y, freq_limits=Y."
+    if [ "$_RESET_MODE" = helios-memory ]; then
+        _RESET_NOTICE="${_RESET_NOTICE} Memory runtime controls reset to Helios defaults Y/N/FF (swapin_cma=Y, lowfile_dump=N, kswapd=FF) where available (not stock Android N/Y/3F)."
+        if [ "$_MEM_RESET_ATTEMPTED" -eq 0 ]; then
+            _RESET_NOTICE="${_RESET_NOTICE} No Memory interfaces were present; Memory restoration was skipped."
+        elif [ "$_MEM_RESET_SKIPPED" -gt 0 ]; then
+            _RESET_NOTICE="${_RESET_NOTICE} $_MEM_RESET_SKIPPED unavailable Memory component(s) were skipped; verify memory-status."
+        else
+            _RESET_NOTICE="${_RESET_NOTICE} Readback verified for every available Memory component."
+        fi
+    fi
+    write_json_result true "reset_all_stock" "stock" "stock" 0 "$_RESET_NOTICE"
 }
 
 # --- Thermal maintain daemon ---
@@ -2259,6 +2726,10 @@ cmd_summary() {
     else
         printf 'Helioz Limits: unavailable (built-in kernel interface not present)\n'
     fi
+    printf 'Memory       : swapin_cma=%s lowfile_dump=%s (runtime only)\n' \
+        "$(read_one "$HELIOZ_MM_DIR/swapin_cma" 2>/dev/null || printf 'N/A')" \
+        "$(read_one "$HELIOZ_MM_DIR/lowfile_dump" 2>/dev/null || printf 'N/A')"
+    printf 'kswapd       : %s\n' "$(for _p in $(kswapd_pids); do if read_kswapd_cpu_state "$_p"; then printf 'pid=%s cpus=%s mask=%s; ' "$_p" "$_KCS_CPUS" "$_KCS_MASK"; fi; done)"
     printf 'TCP / QDisc  : %s / %s\n' "$_cc" "$_qd"
     printf 'Therm Daemon : %s\n' "$(daemon_running && printf 'Running' || printf 'Stopped')"
     printf 'Boot Guard   : %s / 2\n' "$(read_one "$BOOT_GUARD_FILE" 2>/dev/null || printf '0')"
@@ -2268,7 +2739,10 @@ cmd_apply_preset() {
     _preset="$1"
     case "$_preset" in
         stock)
-            cmd_reset_all_stock
+            # The historic quick Stock preset leaves the newer runtime Memory
+            # controls alone. The explicit Settings/global reset opts into the
+            # Helios Memory defaults selected for this module.
+            cmd_reset_all_stock preserve-memory
             return $?
             ;;
         cool)
@@ -2666,6 +3140,11 @@ dispatch_cmd() {
         set-thermal)        cmd_set_thermal "$@" ;;
         set-helioz-limits)  cmd_set_helioz_limits "$@" ;;
         helioz-limits-status) cmd_helioz_limits_status ;;
+        set-helioz-mm)      cmd_set_helioz_mm "$@" ;;
+        set-kswapd-cpus)    cmd_set_kswapd_cpus "$@" ;;
+        memory-status|helioz-mm-status) cmd_memory_status ;;
+        restore-memory)     cmd_restore_memory "$@" ;;
+        memreport)          cmd_memreport "$@" ;;
         set-net)            cmd_set_net "$@" ;;
         set-vm)             cmd_set_vm "$@" ;;
         set-vm-all)         cmd_set_vm_all "$@" ;;

@@ -26,6 +26,8 @@ sleep 5
 
 # heliosctl repeats the completion check immediately before any writer runs.
 # Safe settings are gated by apply_safe_on_boot; OC/volt/EEM by apply_oc_on_boot + guard.
+# Built-in helioz_limits, helioz_mm and kswapd affinity are deliberate runtime-only
+# exclusions: this service never restores or maintains their live values.
 if ! /system/bin/sh "$CTL" boot-apply </dev/null >/dev/null 2>&1; then
     echo "Helios: boot apply failed or was blocked; see boot_notice/daemon log" >&2
     exit 1
