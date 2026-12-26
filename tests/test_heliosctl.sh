@@ -39,6 +39,17 @@ assert_file_eq() {
     fi
 }
 
+assert_file_match() {
+    _label="$1"
+    _path="$2"
+    _regex="$3"
+    if grep -Eq "$_regex" "$_path" 2>/dev/null; then
+        ok "$_label"
+    else
+        fail "$_label (expected /$_regex/ in $_path, got: $(cat "$_path" 2>/dev/null || printf '<MISSING>'))"
+    fi
+}
+
 assert_saved_eq() {
     _label="$1"
     _key="$2"
@@ -52,7 +63,7 @@ assert_saved_eq() {
 }
 
 echo "== 1. Syntax checks =="
-for f in "$CTL" "$REPO_ROOT/module/customize.sh" "$REPO_ROOT/module/service.sh" "$REPO_ROOT/module/action.sh" "$REPO_ROOT/module/uninstall.sh"; do
+for f in "$CTL" "$REPO_ROOT/module/bin/memreport.sh" "$REPO_ROOT/module/customize.sh" "$REPO_ROOT/module/service.sh" "$REPO_ROOT/module/action.sh" "$REPO_ROOT/module/uninstall.sh"; do
     if sh -n "$f"; then ok "sh -n $(basename "$f")"; else fail "sh -n $(basename "$f")"; fi
 done
 for f in "$REPO_ROOT/module/webroot/parsers.js" "$REPO_ROOT/module/webroot/presets.js" "$REPO_ROOT/module/webroot/bridge.js" "$REPO_ROOT/module/webroot/app.js"; do
@@ -65,6 +76,7 @@ mkdir -p \
     "$MOCK/sys/module/mtk_gpufreq_mt6789/parameters" \
     "$MOCK/sys/module/cpufreq_limit/parameters" \
     "$MOCK/sys/module/helioz_limits/parameters" \
+    "$MOCK/sys/module/helioz_mm/parameters" \
     "$MOCK/sys/module/thermal_interface/parameters" \
     "$MOCK/sys/kernel/thermal" \
     "$MOCK/sys/kernel/gpu" \
@@ -77,6 +89,9 @@ mkdir -p \
     "$MOCK/sys/devices/system/cpu/cpufreq/policy6" \
     "$MOCK/proc/eem" \
     "$MOCK/proc/gpufreqv2" \
+    "$MOCK/proc/61" \
+    "$MOCK/proc/62" \
+    "$MOCK/bin" \
     "$MOCK/proc/sys/net/ipv4" \
     "$MOCK/proc/sys/net/core" \
     "$MOCK/proc/sys/vm" \
@@ -171,6 +186,50 @@ frequency limits: honored (freq_limits is Y)
 ttj_mc takes 60000 to 110000 mC. Not touched: the hardware reset at 113500 mC, the power-off of the kernel at 113500 mC
 EOF
 chmod 0444 "$MOCK/sys/module/helioz_limits/parameters/status"
+
+# Built-in Memory interface and two mock kswapd threads. The fake taskset only
+# edits this fixture; it can never change a real host process's affinity.
+printf 'Y\n' > "$MOCK/sys/module/helioz_mm/parameters/swapin_cma"
+printf 'N\n' > "$MOCK/sys/module/helioz_mm/parameters/lowfile_dump"
+for p in 61 62; do
+    if [ "$p" = 61 ]; then name=kswapd0; else name=kswapd1; fi
+    printf '%s\n' "$name" > "$MOCK/proc/$p/comm"
+    printf 'Name:\t%s\nCpus_allowed_list:\t0-7\n' "$name" > "$MOCK/proc/$p/status"
+    printf '/\n' > "$MOCK/proc/$p/cpuset"
+    printf '%s (%s) S 2 0 0 0 -1 2129984 0 0 0 0 1234 567890 0 0 20 0 1 0 5 0 0\n' "$p" "$name" > "$MOCK/proc/$p/stat"
+done
+cat > "$MOCK/bin/taskset" <<'EOF'
+#!/bin/sh
+[ "$1" = "-p" ] || exit 2
+mask="$2"
+pid="$3"
+printf '%s %s %s\n' "$1" "$mask" "$pid" >> "$HELIOS_SYS_ROOT/taskset.calls"
+if [ -f "$HELIOS_SYS_ROOT/taskset.fail" ]; then
+    failure="$(cat "$HELIOS_SYS_ROOT/taskset.fail")"
+    if [ "$failure" = all ] || [ "$failure" = "$pid" ]; then
+        echo "injected taskset failure for $pid" >&2
+        exit 1
+    fi
+fi
+if [ -f "$HELIOS_SYS_ROOT/taskset.ignore" ]; then
+    echo "injected successful no-op for $pid"
+    exit 0
+fi
+mask="$(printf '%s' "$mask" | tr 'a-f' 'A-F')"
+case "$mask" in
+    FF) cpus=0-7 ;;
+    3F) cpus=0-5 ;;
+    F) cpus=0-3 ;;
+    5) cpus=0,2 ;;
+    1) cpus=0 ;;
+    80) cpus=7 ;;
+    *) echo "unsupported mock mask: $mask" >&2; exit 22 ;;
+esac
+sed -i "s/^Cpus_allowed_list:.*/Cpus_allowed_list:\\t$cpus/" "$HELIOS_SYS_ROOT/proc/$pid/status"
+printf 'pid %s new affinity mask: %s\n' "$pid" "$mask"
+EOF
+chmod +x "$MOCK/bin/taskset"
+
 printf '85000, 85000, 85000\n' > "$MOCK/sys/kernel/thermal/ttj"
 printf '95000, 95000, 95000\n' > "$MOCK/sys/kernel/thermal/max_ttj"
 printf '85000\n' > "$MOCK/sys/kernel/thermal/min_ttj"
@@ -234,9 +293,12 @@ cat > "$MOCK/dmesg" <<'EOF'
 [    4.182] helioz_cpu_oc: little (cpu 0-5) stock 2000000 kHz
 [   12.044] gpufreq: volt_offset_steps=0
 [   14.891] [thermal_ttj] ttj_floor_mc=85000
+[   15.001] alloc stall: 300 ms free 12000 kB cma 4000 kB
+[   16.001] low file detected: page cache below 300 MB
+[   17.001] cma: reserved: alloc failed
 EOF
 
-run_ctl() { HELIOS_SYS_ROOT="$MOCK" sh "$CTL" "$@"; }
+run_ctl() { HELIOS_SYS_ROOT="$MOCK" HELIOS_TASKSET="${HELIOS_TASKSET-$MOCK/bin/taskset}" sh "$CTL" "$@"; }
 
 echo "== 3. Status JSON escaping & structure =="
 STATUS_JSON="$(run_ctl status)"
@@ -250,6 +312,11 @@ if printf '%s' "$STATUS_JSON" | python3 -c "import json,sys; d=json.load(sys.std
     ok "status exposes stock helioz_limits defaults, dynamic range and raw read-only report"
 else
     fail "helioz_limits status telemetry missing or incorrect"
+fi
+if printf '%s' "$STATUS_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); m=d['memory']; assert m['helioz_mm_available'] is True and m['swapin_cma']=='Y' and m['lowfile_dump']=='N' and m['kswapd_available'] is True and m['kswapd_read_complete'] is True and m['taskset_available'] is True and m['kswapd_mask']=='FF' and m['kswapd_cpus_allowed']=='0-7' and len(m['kswapd_threads'])==2 and m['memreport_available'] is True and m['defaults']=={'swapin_cma':'Y','lowfile_dump':'N','kswapd_mask':'FF'} and m['stock_defaults']=={'swapin_cma':'N','lowfile_dump':'Y','kswapd_mask':'3F'}" 2>/dev/null; then
+    ok "status exposes independent helioz_mm, kswapd, taskset, memreport and both default profiles"
+else
+    fail "Memory status telemetry missing or incorrect"
 fi
 
 echo "== 4. CPU OC / Voltage writes & bounds =="
@@ -478,6 +545,245 @@ else
     fail "partial-interface telemetry incorrect: $HL_PARTIAL_STATUS"
 fi
 mv "$HL_DIR/freq_limits.off" "$HL_DIR/freq_limits"
+run_ctl disarm-boot >/dev/null
+
+echo "== 7c. Built-in Memory, kswapd affinity & read-only memreport =="
+MM_DIR="$MOCK/sys/module/helioz_mm/parameters"
+MEM_STATUS_JSON="$(run_ctl status memory)"
+if printf '%s' "$MEM_STATUS_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); m=d['memory']; assert d['scope']=='memory' and d['thermal'] is None and d['vm']['mem_total_kb']=='3742848' and m['swapin_cma']=='Y' and m['lowfile_dump']=='N' and m['kswapd_mask']=='FF' and len(m['kswapd_threads'])==2" 2>/dev/null; then
+    ok "memory scope returns Memory and VM telemetry without thermal payload"
+else
+    fail "memory scoped status incorrect: $MEM_STATUS_JSON"
+fi
+MEM_COMMAND_JSON="$(run_ctl memory-status)"
+assert_json_ok "memory-status command emits valid JSON" "$MEM_COMMAND_JSON" "True"
+
+SWAP_STOCK_JSON="$(run_ctl set-helioz-mm swapin_cma N)"
+assert_json_ok "swapin_cma accepts stock-kernel N" "$SWAP_STOCK_JSON" "True"
+assert_file_eq "swapin_cma N reaches its independent node" "$MM_DIR/swapin_cma" "N"
+if printf '%s' "$SWAP_STOCK_JSON" | python3 -c "import json,sys; m=json.load(sys.stdin)['message']; assert 'Runtime only' in m and 'Stock-kernel behavior' in m and 'already there remain' in m" 2>/dev/null; then
+    ok "swapin_cma=N explains stock behavior and existing CMA pages"
+else
+    fail "swapin_cma warning payload incorrect: $SWAP_STOCK_JSON"
+fi
+assert_json_ok "swapin_cma rejects invalid boolean" "$(run_ctl set-helioz-mm swapin_cma maybe || true)" "False"
+assert_file_eq "invalid swapin_cma leaves prior value unchanged" "$MM_DIR/swapin_cma" "N"
+LOWFILE_JSON="$(run_ctl set-helioz-mm lowfile_dump Y)"
+assert_json_ok "lowfile_dump accepts stock-kernel Y" "$LOWFILE_JSON" "True"
+assert_file_eq "lowfile_dump Y reaches its independent node" "$MM_DIR/lowfile_dump" "Y"
+if printf '%s' "$LOWFILE_JSON" | python3 -c "import json,sys; m=json.load(sys.stdin)['message']; assert '300 MB' in m and 'one line per process' in m and 'during reclaim' in m and '10 s' in m" 2>/dev/null; then
+    ok "lowfile_dump=Y warns about per-process reclaim-time dump overhead"
+else
+    fail "lowfile_dump warning payload incorrect: $LOWFILE_JSON"
+fi
+mv "$MM_DIR/swapin_cma" "$MM_DIR/swapin_cma.off"
+MISSING_MM_JSON="$(run_ctl set-helioz-mm swapin_cma Y || true)"
+mv "$MM_DIR/swapin_cma.off" "$MM_DIR/swapin_cma"
+assert_json_ok "missing independent helioz_mm node is returned" "$MISSING_MM_JSON" "False"
+if printf '%s' "$MISSING_MM_JSON" | python3 -c "import json,sys; assert json.load(sys.stdin)['code']==127" 2>/dev/null; then
+    ok "missing helioz_mm writer returns availability error 127"
+else
+    fail "missing helioz_mm writer error incorrect: $MISSING_MM_JSON"
+fi
+mv "$MM_DIR/lowfile_dump" "$MM_DIR/lowfile_dump.off"
+mkdir "$MM_DIR/lowfile_dump"
+REJECTED_MM_JSON="$(run_ctl set-helioz-mm lowfile_dump N || true)"
+rmdir "$MM_DIR/lowfile_dump"
+mv "$MM_DIR/lowfile_dump.off" "$MM_DIR/lowfile_dump"
+assert_json_ok "rejected helioz_mm write is returned" "$REJECTED_MM_JSON" "False"
+assert_file_eq "rejected lowfile_dump write preserves prior readback" "$MM_DIR/lowfile_dump" "Y"
+
+KS_STOCK_JSON="$(run_ctl set-kswapd-cpus 0x3f)"
+assert_json_ok "kswapd accepts 0x3f and canonicalizes it" "$KS_STOCK_JSON" "True"
+assert_file_match "kswapd0 readback uses stock CPUs 0-5" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-5$'
+assert_file_match "kswapd1 readback uses stock CPUs 0-5" "$MOCK/proc/62/status" '^Cpus_allowed_list:[[:space:]]*0-5$'
+if printf '%s' "$KS_STOCK_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['applied']=='3F' and 'Updated 2 kswapd thread(s)' in d['message'] and 'Cortex-A55' in d['message']" 2>/dev/null; then
+    ok "kswapd success reports canonical mask, every thread and stock core meaning"
+else
+    fail "kswapd stock payload incorrect: $KS_STOCK_JSON"
+fi
+KS_CUSTOM_JSON="$(run_ctl set-kswapd-cpus 5)"
+assert_json_ok "kswapd accepts a custom hexadecimal mask" "$KS_CUSTOM_JSON" "True"
+assert_file_match "custom mask readback preserves noncontiguous CPUs" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0,2$'
+KS_MIXED_JSON="$(run_ctl memory-status)"
+if printf '%s' "$KS_MIXED_JSON" | python3 -c "import json,sys; m=json.load(sys.stdin)['memory']; assert m['kswapd_mask']=='5' and m['kswapd_cpus_allowed']=='0,2'" 2>/dev/null; then
+    ok "telemetry converts noncontiguous CPU lists back to a mask"
+else
+    fail "custom mask telemetry incorrect: $KS_MIXED_JSON"
+fi
+KS_HELIOS_JSON="$(run_ctl set-kswapd-cpus FF)"
+assert_json_ok "kswapd accepts Helios FF mask" "$KS_HELIOS_JSON" "True"
+if printf '%s' "$KS_HELIOS_JSON" | python3 -c "import json,sys; m=json.load(sys.stdin)['message']; assert 'all eight cores' in m and 'increase power' in m and 'unverified' in m and 'Runtime only until reboot' in m" 2>/dev/null; then
+    ok "kswapd=FF returns fast-core power and unverified-impact warnings"
+else
+    fail "kswapd Helios warning payload incorrect: $KS_HELIOS_JSON"
+fi
+for bad_mask in 0 100 GG -1 ''; do
+    assert_json_ok "invalid kswapd mask '$bad_mask' rejected" "$(run_ctl set-kswapd-cpus "$bad_mask" || true)" "False"
+done
+assert_file_match "invalid masks leave kswapd0 at FF" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-7$'
+MISSING_TASKSET_JSON="$(HELIOS_SYS_ROOT="$MOCK" HELIOS_TASKSET='' sh "$CTL" set-kswapd-cpus 3F || true)"
+assert_json_ok "missing taskset fails closed" "$MISSING_TASKSET_JSON" "False"
+if printf '%s' "$MISSING_TASKSET_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['code']==127 and 'not changed' in d['message']" 2>/dev/null; then
+    ok "missing taskset returns availability error and says no change"
+else
+    fail "missing taskset payload incorrect: $MISSING_TASKSET_JSON"
+fi
+: > "$MOCK/taskset.ignore"
+KS_NOOP_JSON="$(run_ctl set-kswapd-cpus 3F || true)"
+rm -f "$MOCK/taskset.ignore"
+assert_json_ok "successful taskset no-op is rejected by readback" "$KS_NOOP_JSON" "False"
+if printf '%s' "$KS_NOOP_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['code']==1 and 'readback' in d['message'] and d['applied']=='FF'" 2>/dev/null; then
+    ok "affinity mismatch reports actual and requested masks"
+else
+    fail "affinity no-op payload incorrect: $KS_NOOP_JSON"
+fi
+printf 'all\n' > "$MOCK/taskset.fail"
+KS_FAIL_JSON="$(run_ctl set-kswapd-cpus 3F || true)"
+rm -f "$MOCK/taskset.fail"
+assert_json_ok "taskset tool failure is returned" "$KS_FAIL_JSON" "False"
+assert_file_match "failed first taskset leaves kswapd0 unchanged" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-7$'
+printf '62\n' > "$MOCK/taskset.fail"
+KS_PARTIAL_JSON="$(run_ctl set-kswapd-cpus 3F || true)"
+rm -f "$MOCK/taskset.fail"
+assert_json_ok "per-PID failure after an earlier success is returned" "$KS_PARTIAL_JSON" "False"
+if printf '%s' "$KS_PARTIAL_JSON" | python3 -c "import json,sys; m=json.load(sys.stdin)['message']; assert '1 earlier thread(s) may already have changed' in m and 'Verify every kswapd thread' in m" 2>/dev/null; then
+    ok "partial affinity update explicitly warns about earlier changed threads"
+else
+    fail "partial affinity payload incorrect: $KS_PARTIAL_JSON"
+fi
+assert_file_match "partial update records actual kswapd0 change" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-5$'
+assert_file_match "partial update leaves failed kswapd1 unchanged" "$MOCK/proc/62/status" '^Cpus_allowed_list:[[:space:]]*0-7$'
+run_ctl set-kswapd-cpus FF >/dev/null
+mv "$MOCK/proc/62/status" "$MOCK/proc/62/status.off"
+KS_PREFLIGHT_JSON="$(run_ctl set-kswapd-cpus 3F || true)"
+assert_json_ok "unreadable second thread fails during preflight" "$KS_PREFLIGHT_JSON" "False"
+assert_file_match "preflight failure attempts no kswapd0 write" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-7$'
+mv "$MOCK/proc/62/status.off" "$MOCK/proc/62/status"
+sed -i 's/^Cpus_allowed_list:.*/Cpus_allowed_list:\t0-5/' "$MOCK/proc/61/status"
+MIXED_STATUS_JSON="$(run_ctl memory-status)"
+if printf '%s' "$MIXED_STATUS_JSON" | python3 -c "import json,sys; m=json.load(sys.stdin)['memory']; assert m['kswapd_read_complete'] is True and m['kswapd_mask']=='' and len(m['kswapd_threads'])==2 and m['kswapd_threads'][0]['cpus_allowed_mask']=='3F' and m['kswapd_threads'][1]['cpus_allowed_mask']=='FF'" 2>/dev/null; then
+    ok "telemetry preserves per-thread values when affinity is mixed"
+else
+    fail "mixed affinity telemetry incorrect: $MIXED_STATUS_JSON"
+fi
+run_ctl set-kswapd-cpus FF >/dev/null
+
+STOCK_PROFILE_JSON="$(run_ctl restore-memory stock)"
+assert_json_ok "dedicated stock-kernel Memory profile applies N/Y/3F" "$STOCK_PROFILE_JSON" "True"
+assert_file_eq "stock profile sets swapin_cma=N" "$MM_DIR/swapin_cma" "N"
+assert_file_eq "stock profile sets lowfile_dump=Y" "$MM_DIR/lowfile_dump" "Y"
+assert_file_match "stock profile sets kswapd0=3F" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-5$'
+assert_file_match "stock profile sets kswapd1=3F" "$MOCK/proc/62/status" '^Cpus_allowed_list:[[:space:]]*0-5$'
+assert_json_ok "restore-memory rejects a missing profile with JSON" "$(run_ctl restore-memory || true)" "False"
+assert_json_ok "restore-memory rejects an invalid mode with JSON" "$(run_ctl restore-memory helios bogus || true)" "False"
+assert_json_ok "restore-memory rejects extra arguments with JSON" "$(run_ctl restore-memory helios required extra || true)" "False"
+HELIOS_PROFILE_JSON="$(run_ctl restore-memory helios)"
+assert_json_ok "dedicated Helios Memory profile applies Y/N/FF" "$HELIOS_PROFILE_JSON" "True"
+assert_file_eq "Helios profile sets swapin_cma=Y" "$MM_DIR/swapin_cma" "Y"
+assert_file_eq "Helios profile sets lowfile_dump=N" "$MM_DIR/lowfile_dump" "N"
+assert_file_match "Helios profile sets kswapd0=FF" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-7$'
+MEM_CONFIG_JSON="$(run_ctl export-config)"
+if printf '%s' "$MEM_CONFIG_JSON" | python3 -c "import json,sys; s=json.load(sys.stdin)['saved']; assert not {'swapin_cma','lowfile_dump','kswapd_mask','helioz_mm','memory'} & set(s)" 2>/dev/null; then
+    ok "Memory values are absent from persistent config"
+else
+    fail "Memory values leaked into persistent config: $MEM_CONFIG_JSON"
+fi
+
+# Runtime-only exclusion covers boot-apply, daemon maintenance and the old
+# quick Stock preset. The explicit global reset intentionally uses Y/N/FF.
+run_ctl restore-memory stock >/dev/null
+run_ctl set-config apply_safe_on_boot 1 >/dev/null
+run_ctl boot-apply >/dev/null
+run_ctl daemon-tick >/dev/null
+assert_file_eq "boot-apply and daemon leave swapin_cma untouched" "$MM_DIR/swapin_cma" "N"
+assert_file_eq "boot-apply and daemon leave lowfile_dump untouched" "$MM_DIR/lowfile_dump" "Y"
+assert_file_match "boot-apply and daemon leave kswapd affinity untouched" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-5$'
+run_ctl apply-preset stock >/dev/null
+assert_file_eq "quick Stock preset preserves swapin_cma" "$MM_DIR/swapin_cma" "N"
+assert_file_eq "quick Stock preset preserves lowfile_dump" "$MM_DIR/lowfile_dump" "Y"
+assert_file_match "quick Stock preset preserves kswapd affinity" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-5$'
+GLOBAL_RESET_JSON="$(run_ctl reset-stock)"
+assert_json_ok "global reset applies selected Helios Memory defaults" "$GLOBAL_RESET_JSON" "True"
+assert_file_eq "global reset sets swapin_cma=Y" "$MM_DIR/swapin_cma" "Y"
+assert_file_eq "global reset sets lowfile_dump=N" "$MM_DIR/lowfile_dump" "N"
+assert_file_match "global reset sets kswapd=FF" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-7$'
+if printf '%s' "$GLOBAL_RESET_JSON" | python3 -c "import json,sys; m=json.load(sys.stdin)['message']; assert 'Y/N/FF' in m and 'not stock Android N/Y/3F' in m and 'Readback verified for every available Memory component' in m" 2>/dev/null; then
+    ok "global reset message distinguishes Helios defaults and confirms readback"
+else
+    fail "global reset Memory message incorrect: $GLOBAL_RESET_JSON"
+fi
+
+mv "$MM_DIR/swapin_cma" "$MM_DIR/swapin_cma.off"
+OPTIONAL_PARTIAL_JSON="$(run_ctl reset-stock)"
+assert_json_ok "global reset reports an optional missing-node skip" "$OPTIONAL_PARTIAL_JSON" "True"
+assert_file_eq "optional partial reset still applies lowfile_dump=N" "$MM_DIR/lowfile_dump" "N"
+assert_file_match "optional partial reset still applies kswapd=FF" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-7$'
+if printf '%s' "$OPTIONAL_PARTIAL_JSON" | python3 -c "import json,sys; m=json.load(sys.stdin)['message']; assert '1 unavailable Memory component(s) were skipped' in m and 'verify memory-status' in m" 2>/dev/null; then
+    ok "optional partial reset names the skipped component count"
+else
+    fail "optional partial reset message incorrect: $OPTIONAL_PARTIAL_JSON"
+fi
+mv "$MM_DIR/swapin_cma.off" "$MM_DIR/swapin_cma"
+run_ctl restore-memory helios >/dev/null
+mv "$MM_DIR/lowfile_dump" "$MM_DIR/lowfile_dump.off"
+mkdir "$MM_DIR/lowfile_dump"
+REJECTED_RESET_JSON="$(run_ctl reset-stock || true)"
+rmdir "$MM_DIR/lowfile_dump"
+mv "$MM_DIR/lowfile_dump.off" "$MM_DIR/lowfile_dump"
+assert_json_ok "global reset fails when an existing Memory node rejects writing" "$REJECTED_RESET_JSON" "False"
+if printf '%s' "$REJECTED_RESET_JSON" | python3 -c "import json,sys; m=json.load(sys.stdin)['message']; assert 'completed only partially' in m and 'Memory could not be restored to Helios defaults Y/N/FF' in m" 2>/dev/null; then
+    ok "rejected Memory reset write returns an explicit partial-failure error"
+else
+    fail "rejected Memory reset error incorrect: $REJECTED_RESET_JSON"
+fi
+run_ctl restore-memory helios >/dev/null
+
+mv "$MM_DIR/swapin_cma" "$MM_DIR/swapin_cma.off"
+PARTIAL_PROFILE_JSON="$(run_ctl restore-memory stock || true)"
+assert_json_ok "dedicated profile reports a missing required component" "$PARTIAL_PROFILE_JSON" "False"
+assert_file_eq "partial profile still applies independent lowfile_dump" "$MM_DIR/lowfile_dump" "Y"
+assert_file_match "partial profile still applies independent kswapd mask" "$MOCK/proc/61/status" '^Cpus_allowed_list:[[:space:]]*0-5$'
+mv "$MM_DIR/swapin_cma.off" "$MM_DIR/swapin_cma"
+run_ctl restore-memory helios >/dev/null
+mv "$MM_DIR" "$MM_DIR.off"
+mv "$MOCK/proc/61/comm" "$MOCK/proc/61/comm.off"
+mv "$MOCK/proc/62/comm" "$MOCK/proc/62/comm.off"
+OPTIONAL_RESET_JSON="$(run_ctl reset-stock)"
+assert_json_ok "general reset skips cleanly when all optional Memory controls are absent" "$OPTIONAL_RESET_JSON" "True"
+if printf '%s' "$OPTIONAL_RESET_JSON" | python3 -c "import json,sys; m=json.load(sys.stdin)['message']; assert 'No Memory interfaces were present; Memory restoration was skipped' in m" 2>/dev/null; then
+    ok "no-interface global reset explicitly reports the Memory skip"
+else
+    fail "no-interface global reset message incorrect: $OPTIONAL_RESET_JSON"
+fi
+NO_MEMORY_PROFILE_JSON="$(run_ctl restore-memory helios || true)"
+assert_json_ok "dedicated profile fails when no Memory controls exist" "$NO_MEMORY_PROFILE_JSON" "False"
+if printf '%s' "$NO_MEMORY_PROFILE_JSON" | python3 -c "import json,sys; assert json.load(sys.stdin)['code']==127" 2>/dev/null; then
+    ok "missing dedicated Memory profile returns availability error 127"
+else
+    fail "missing Memory profile error incorrect: $NO_MEMORY_PROFILE_JSON"
+fi
+mv "$MM_DIR.off" "$MM_DIR"
+mv "$MOCK/proc/61/comm.off" "$MOCK/proc/61/comm"
+mv "$MOCK/proc/62/comm.off" "$MOCK/proc/62/comm"
+run_ctl restore-memory helios >/dev/null
+
+MEMREPORT_JSON="$(run_ctl memreport)"
+assert_json_ok "bundled memreport returns valid JSON" "$MEMREPORT_JSON" "True"
+if printf '%s' "$MEMREPORT_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); r=d['report']; assert d['read_only'] is True and 'app/package names' in d['privacy_warning'] and 'Review before sharing' in d['privacy_warning'] and 'memreport 1' in r and 'swapin_cma Y' in r and 'lowfile_dump N' in r and 'kswapd0 pid 61 cpus 0-7' in r" 2>/dev/null; then
+    ok "memreport includes live Memory/kswapd data and explicit privacy warning"
+else
+    fail "memreport payload incorrect: $MEMREPORT_JSON"
+fi
+assert_file_eq "memreport does not change swapin_cma" "$MM_DIR/swapin_cma" "Y"
+assert_file_eq "memreport does not change lowfile_dump" "$MM_DIR/lowfile_dump" "N"
+MISSING_REPORT_JSON="$(HELIOS_SYS_ROOT="$MOCK" HELIOS_TASKSET="$MOCK/bin/taskset" HELIOS_MEMREPORT_SCRIPT="$MOCK/absent-memreport" sh "$CTL" memreport || true)"
+assert_json_ok "missing bundled memreport fails cleanly" "$MISSING_REPORT_JSON" "False"
+if printf '%s' "$MISSING_REPORT_JSON" | python3 -c "import json,sys; assert json.load(sys.stdin)['code']==127" 2>/dev/null; then
+    ok "missing memreport returns availability error 127"
+else
+    fail "missing memreport error incorrect: $MISSING_REPORT_JSON"
+fi
 run_ctl disarm-boot >/dev/null
 
 echo "== 8. TCP & VM controls =="
@@ -934,6 +1240,163 @@ else
     fail "Preview helioz_limits parity"
 fi
 
+echo "== 11e. Preview Memory parity, resets & privacy =="
+if node - "$REPO_ROOT/module/webroot/bridge.js" <<'NODE'
+const assert = require('assert');
+global.window = global;
+require(process.argv[2]);
+const bridge = global.HeliosBridge;
+(async () => {
+  let s = await bridge.call('status', 'memory');
+  assert.strictEqual(s.scope, 'memory');
+  assert.strictEqual(s.thermal, null);
+  assert.strictEqual(s.helioz_limits, null);
+  assert(s.vm && s.memory);
+  assert.strictEqual(s.memory.swapin_cma, 'Y');
+  assert.strictEqual(s.memory.lowfile_dump, 'N');
+  assert.strictEqual(s.memory.kswapd_mask, 'FF');
+  assert.strictEqual(s.memory.kswapd_cpus_allowed, '0-7');
+  assert.strictEqual(s.memory.taskset_available, true);
+  assert.strictEqual(s.memory.memreport_available, true);
+  assert.deepStrictEqual(s.memory.defaults, { swapin_cma: 'Y', lowfile_dump: 'N', kswapd_mask: 'FF' });
+  assert.deepStrictEqual(s.memory.stock_defaults, { swapin_cma: 'N', lowfile_dump: 'Y', kswapd_mask: '3F' });
+
+  let r = await bridge.call('set-helioz-mm', 'swapin_cma', 'N');
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.applied, 'N');
+  assert(r.message.includes('Runtime only') && r.message.includes('already there remain'));
+  r = await bridge.call('set-helioz-mm', 'swapin_cma', 'maybe');
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 22);
+  r = await bridge.call('set-helioz-mm', 'lowfile_dump', 'Y');
+  assert.strictEqual(r.ok, true);
+  assert(r.message.includes('300 MB') && r.message.includes('one line per process') && r.message.includes('10 s'));
+
+  r = await bridge.call('set-kswapd-cpus', '0x3f');
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.applied, '3F');
+  s = await bridge.call('memory-status');
+  assert.strictEqual(s.memory.kswapd_cpus_allowed, '0-5');
+  r = await bridge.call('set-kswapd-cpus', '5');
+  assert.strictEqual(r.ok, true);
+  s = await bridge.call('memory-status');
+  assert.strictEqual(s.memory.kswapd_mask, '5');
+  assert.strictEqual(s.memory.kswapd_cpus_allowed, '0,2');
+  for (const bad of ['0', '100', 'GG', '-1', '']) {
+    r = await bridge.call('set-kswapd-cpus', bad);
+    assert.strictEqual(r.ok, false, `invalid mask ${bad}`);
+    assert.strictEqual(r.code, 22);
+  }
+  bridge.setSimFlags({ tasksetLoaded: false });
+  r = await bridge.call('set-kswapd-cpus', '3F');
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 127);
+  s = await bridge.call('memory-status');
+  assert.strictEqual(s.memory.kswapd_mask, '5');
+  bridge.setSimFlags({ tasksetLoaded: true });
+
+  r = await bridge.call('restore-memory', 'stock');
+  assert.strictEqual(r.ok, true);
+  s = await bridge.call('memory-status');
+  assert.strictEqual(s.memory.swapin_cma, 'N');
+  assert.strictEqual(s.memory.lowfile_dump, 'Y');
+  assert.strictEqual(s.memory.kswapd_mask, '3F');
+  r = await bridge.call('restore-memory', 'helios');
+  assert.strictEqual(r.ok, true);
+  s = await bridge.call('memory-status');
+  assert.strictEqual(s.memory.swapin_cma, 'Y');
+  assert.strictEqual(s.memory.lowfile_dump, 'N');
+  assert.strictEqual(s.memory.kswapd_mask, 'FF');
+  for (const args of [[], ['helios', 'bogus'], ['helios', 'required', 'extra']]) {
+    r = await bridge.call('restore-memory', ...args);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, 22);
+  }
+
+  bridge.setSimFlags({ swapinCmaWritable: false });
+  s = await bridge.call('memory-status');
+  assert.strictEqual(s.memory.swapin_cma_available, true);
+  assert.strictEqual(s.memory.swapin_cma_writable, false);
+  const readOnlyValue = s.memory.swapin_cma;
+  r = await bridge.call('set-helioz-mm', 'swapin_cma', readOnlyValue === 'Y' ? 'N' : 'Y');
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 13);
+  s = await bridge.call('memory-status');
+  assert.strictEqual(s.memory.swapin_cma, readOnlyValue);
+  r = await bridge.call('restore-memory', 'stock', 'required');
+  assert.strictEqual(r.ok, false);
+  r = await bridge.call('reset-stock');
+  assert.strictEqual(r.ok, false, 'existing read-only node must not be skipped by global reset');
+  bridge.setSimFlags({ swapinCmaWritable: true });
+  await bridge.call('restore-memory', 'helios', 'required');
+
+  const exported = await bridge.call('export-config');
+  const saved = exported.saved || {};
+  for (const key of ['swapin_cma', 'lowfile_dump', 'kswapd_mask', 'helioz_mm', 'memory']) {
+    assert(!(key in saved), `runtime Memory key persisted: ${key}`);
+  }
+  await bridge.call('restore-memory', 'stock');
+  await bridge.call('set-config', 'apply_safe_on_boot', '1');
+  await bridge.call('boot-apply');
+  await bridge.call('daemon-tick');
+  s = await bridge.call('memory-status');
+  assert.strictEqual(s.memory.swapin_cma, 'N');
+  assert.strictEqual(s.memory.lowfile_dump, 'Y');
+  assert.strictEqual(s.memory.kswapd_mask, '3F');
+  await bridge.call('apply-preset', 'stock');
+  s = await bridge.call('memory-status');
+  assert.strictEqual(s.memory.swapin_cma, 'N');
+  assert.strictEqual(s.memory.lowfile_dump, 'Y');
+  assert.strictEqual(s.memory.kswapd_mask, '3F');
+  r = await bridge.call('reset-stock');
+  assert.strictEqual(r.ok, true);
+  assert(r.message.includes('Y/N/FF') && r.message.includes('not stock Android N/Y/3F'));
+  s = await bridge.call('memory-status');
+  assert.strictEqual(s.memory.swapin_cma, 'Y');
+  assert.strictEqual(s.memory.lowfile_dump, 'N');
+  assert.strictEqual(s.memory.kswapd_mask, 'FF');
+
+  bridge.setSimFlags({ swapinCmaLoaded: false });
+  r = await bridge.call('reset-stock');
+  assert.strictEqual(r.ok, true);
+  assert(r.message.includes('1 unavailable Memory component(s) were skipped'));
+  r = await bridge.call('restore-memory', 'stock', 'required');
+  assert.strictEqual(r.ok, false);
+  s = await bridge.call('memory-status');
+  assert.strictEqual(s.memory.lowfile_dump, 'Y');
+  assert.strictEqual(s.memory.kswapd_mask, '3F');
+  bridge.setSimFlags({ swapinCmaLoaded: true, tasksetLoaded: false });
+  r = await bridge.call('reset-stock');
+  assert.strictEqual(r.ok, false);
+  assert(r.message.includes('completed only partially'));
+  bridge.setSimFlags({ tasksetLoaded: true, heliozMmLoaded: false, kswapdLoaded: false });
+  r = await bridge.call('reset-stock');
+  assert.strictEqual(r.ok, true);
+  assert(r.message.includes('No Memory interfaces were present; Memory restoration was skipped'));
+  r = await bridge.call('restore-memory', 'helios', 'required');
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 127);
+
+  bridge.setSimFlags({ heliozMmLoaded: true, kswapdLoaded: true });
+  await bridge.call('restore-memory', 'helios', 'required');
+  r = await bridge.call('memreport');
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.read_only, true);
+  assert(r.privacy_warning.includes('app/package names') && r.privacy_warning.includes('Review before sharing'));
+  assert(r.report.includes('Preview simulation') && r.report.includes('swapin_cma Y') && r.report.includes('lowfile_dump N'));
+  bridge.setSimFlags({ memreportLoaded: false });
+  r = await bridge.call('memreport');
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 127);
+  console.log('PASS Preview Memory assertions');
+})().catch((error) => { console.error(error); process.exit(1); });
+NODE
+then
+    ok "Preview Memory defaults, writers, masks, runtime exclusion, resets and report privacy"
+else
+    fail "Preview Memory parity"
+fi
+
 echo "== 12. New module features (battery, cpufreq, storage, vfs, drop-caches, diag, dmesg) =="
 if printf '%s' "$STATUS_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['battery']['capacity']=='82' and d['battery']['health']=='Good' and len(d['cpufreq']['policies'])==2 and d['cpufreq']['loadavg']=='1.25 1.40 1.15' and d['storage']['device']=='mmcblk0' and d['storage']['scheduler']=='mq-deadline' and d['vm']['vfs_cache_pressure']=='100'" 2>/dev/null; then
     ok "status includes battery, cpufreq, storage, vfs_cache_pressure"
@@ -959,18 +1422,22 @@ assert_json_ok "drop-caches" "$(run_ctl drop-caches)" "True"
 assert_file_eq "drop_caches received 3" "$MOCK/proc/sys/vm/drop_caches" "3"
 
 DIAG_JSON="$(run_ctl diag-report)"
-if printf '%s' "$DIAG_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and 'helioz_cpu_oc/status' in d['report'] and 'mtk_gpufreq_mt6789/oc_status' in d['report']" 2>/dev/null; then
+if printf '%s' "$DIAG_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and 'helioz_cpu_oc/status' in d['report'] and 'mtk_gpufreq_mt6789/oc_status' in d['report'] and '--- Memory' in d['report'] and 'swapin_cma: Y' in d['report'] and 'lowfile_dump: N' in d['report'] and 'mask=FF' in d['report']" 2>/dev/null; then
     ok "diag-report emits valid bundle"
 else
     fail "diag-report failed"
 fi
 
 DMESG_JSON="$(run_ctl dmesg-filter)"
-if printf '%s' "$DMESG_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and 'helioz_cpu_oc' in d['log'] and 'thermal_ttj' in d['log'] and 'unrelated' not in d['log']" 2>/dev/null; then
+if printf '%s' "$DMESG_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True and 'helioz_cpu_oc' in d['log'] and 'thermal_ttj' in d['log'] and 'alloc stall' in d['log'] and 'low file detected' in d['log'] and 'cma: reserved: alloc failed' in d['log'] and 'unrelated' not in d['log']" 2>/dev/null; then
     ok "dmesg-filter isolates HeliosKernel lines"
 else
     fail "dmesg-filter failed"
 fi
+
+run_ctl summary > "$MOCK/summary.txt"
+assert_file_match "summary includes live Memory switches" "$MOCK/summary.txt" '^Memory[[:space:]]*: swapin_cma=Y lowfile_dump=N \(runtime only\)$'
+assert_file_match "summary includes per-thread kswapd affinity" "$MOCK/summary.txt" '^kswapd[[:space:]]*: .*pid=61 cpus=0-7 mask=FF.*pid=62 cpus=0-7 mask=FF'
 
 echo "== 13. Scoped status, batched writers & single-shell run-refresh =="
 # Recreate /proc/eem (removed in Section 10) to test scoped EEM reads
@@ -1285,6 +1752,13 @@ MISSING_THERMAL="$(apply_preset_thermal || true)"
 assert_json_ok "nonzero TTJ floor rejected when thermal node is missing" "$MISSING_THERMAL" "False"
 assert_file_eq "missing TTJ node fails before clock transition" "$MOCK/sys/module/helioz_cpu_oc/parameters/little_khz" "2400000"
 mv "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc.off" "$MOCK/sys/module/thermal_interface/parameters/ttj_floor_mc"
+
+echo "== 16. Upstream memreport fixture suite =="
+if sh "$REPO_ROOT/tests/memreport_test/run.sh" > "$MOCK/memreport-upstream.log" 2>&1; then
+    ok "upstream memreport fixtures pass under all available shells"
+else
+    fail "upstream memreport fixtures failed: $(cat "$MOCK/memreport-upstream.log")"
+fi
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

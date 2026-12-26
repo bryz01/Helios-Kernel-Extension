@@ -4,7 +4,7 @@
 SKIPUNZIP=0
 
 ui_print "***********************************************"
-ui_print "       Helios Kernel Extension  v1.3.0         "
+ui_print "       Helios Kernel Extension  v1.4.0         "
 ui_print "  SM-A075F / MT6789 (HeliosKernel WebUI Tuner) "
 ui_print "***********************************************"
 
@@ -28,6 +28,7 @@ esac
 # Set executable permissions for module scripts & CLI ONLY
 # (Do NOT touch webroot permissions/SELinux context — KSU sets them automatically)
 set_perm "$MODPATH/bin/heliosctl" 0 0 0755
+set_perm "$MODPATH/bin/memreport.sh" 0 0 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
@@ -72,11 +73,25 @@ ui_print "- Probing HeliosKernel interfaces:"
 [ -d /sys/module/helioz_limits/parameters ] \
     && ui_print "  [OK] Built-in Helioz Limits (runtime only; no boot apply)" \
     || ui_print "  [--] Built-in helioz_limits not present"
+[ -d /sys/module/helioz_mm/parameters ] \
+    && ui_print "  [OK] Built-in Memory switches (runtime only; no boot apply)" \
+    || ui_print "  [--] Built-in helioz_mm not present"
+if command -v taskset >/dev/null 2>&1 || [ -x /system/bin/taskset ]; then
+    ui_print "  [OK] taskset found (kswapd affinity is probed live in WebUI)"
+else
+    ui_print "  [--] taskset not found; kswapd affinity control unavailable"
+fi
+[ -r "$MODPATH/bin/memreport.sh" ] \
+    && ui_print "  [OK] Read-only memreport bundled (explicit generation; review privacy)" \
+    || ui_print "  [!!] Bundled memreport.sh missing"
 [ -r /proc/sys/net/ipv4/tcp_congestion_control ] \
     && ui_print "  [OK] TCP Congestion ($(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null))" \
     || ui_print "  [--] TCP sysctl unreadable"
 
 ui_print "-----------------------------------------------"
 ui_print "- Automatic boot apply is OFF until you explicitly re-enable it."
+ui_print "- Memory/kswapd changes are runtime-only and are never boot-applied."
+ui_print "- Global reset uses Helios Y/N/FF; the dedicated stock profile uses N/Y/3F."
+ui_print "- Generate memreport only on demand; review app/device data before sharing."
 ui_print "- Open WebUI in KernelSU/BakaSU/KsuWebUI to review values and tune."
 ui_print "***********************************************"

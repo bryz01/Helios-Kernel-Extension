@@ -14,7 +14,8 @@
     return "'" + s.replace(/'/g, "'\\''") + "'";
   }
 
-  function execRaw(command, options) {
+  function execRaw(command, timeoutMs) {
+    const timeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 12000;
     return new Promise((resolve) => {
       if (!hasKsu()) {
         resolve({ errno: 127, stdout: '', stderr: 'No window.ksu bridge available' });
@@ -26,8 +27,8 @@
         if (settled) return;
         settled = true;
         delete global[cbName];
-        resolve({ errno: 124, stdout: '', stderr: 'Command timed out after 12s' });
-      }, 12000);
+        resolve({ errno: 124, stdout: '', stderr: `Command timed out after ${Math.round(timeout / 1000)}s` });
+      }, timeout);
 
       global[cbName] = function (errno, stdout, stderr) {
         if (settled) return;
@@ -42,7 +43,7 @@
       };
 
       try {
-        const optsJson = options ? JSON.stringify(options) : '{}';
+        const optsJson = '{}';
         if (global.ksu.exec.length === 1) {
           // Rare synchronous fallback
           const out = global.ksu.exec(command);
@@ -64,6 +65,17 @@
     cpuLimitLoaded: false,
     heliozLimitsLoaded: true,
     heliozHeatAvailable: true,
+    heliozMmLoaded: true,
+    hmSwapinLoaded: true,
+    hmLowfileLoaded: true,
+    hmSwapinWritable: true,
+    hmLowfileWritable: true,
+    hmSwapinCma: 'Y',
+    hmLowfileDump: 'N',
+    kswapdLoaded: true,
+    kswapdMask: 'FF',
+    tasksetLoaded: true,
+    memreportLoaded: true,
     hlTtjMaxMc: 110000,
     hlTtjMc: 0,
     hlHoldBudget: 'Y',
@@ -133,7 +145,103 @@
     ].join('\n');
   }
 
-  function buildSimStatus() {
+  function normalizeSimCpuMask(raw) {
+    let value = String(raw).replace(/^0[xX]/, '');
+    if (!/^[0-9a-fA-F]+$/.test(value)) return null;
+    value = value.replace(/^0+(?=[0-9a-fA-F])/, '');
+    if (value.length > 2 || !/[1-9a-fA-F]/.test(value)) return null;
+    return value.toUpperCase();
+  }
+
+  function simCpuList(mask) {
+    const value = Number.parseInt(mask, 16);
+    const ranges = [];
+    let start = -1;
+    for (let cpu = 0; cpu <= 8; cpu++) {
+      const enabled = cpu < 8 && (value & (1 << cpu)) !== 0;
+      if (enabled && start < 0) start = cpu;
+      if (!enabled && start >= 0) {
+        ranges.push(start === cpu - 1 ? String(start) : `${start}-${cpu - 1}`);
+        start = -1;
+      }
+    }
+    return ranges.join(',');
+  }
+
+  function buildSimMemory() {
+    const swapAvailable = sim.heliozMmLoaded && sim.hmSwapinLoaded;
+    const lowfileAvailable = sim.heliozMmLoaded && sim.hmLowfileLoaded;
+    const mmAvailable = swapAvailable || lowfileAvailable;
+    const cpus = sim.kswapdLoaded ? simCpuList(sim.kswapdMask) : '';
+    return {
+      available: mmAvailable || sim.kswapdLoaded || sim.memreportLoaded,
+      helioz_mm_available: mmAvailable,
+      swapin_cma_available: swapAvailable,
+      swapin_cma: swapAvailable ? sim.hmSwapinCma : '',
+      swapin_cma_writable: swapAvailable && sim.hmSwapinWritable,
+      lowfile_dump_available: lowfileAvailable,
+      lowfile_dump: lowfileAvailable ? sim.hmLowfileDump : '',
+      lowfile_dump_writable: lowfileAvailable && sim.hmLowfileWritable,
+      kswapd_available: sim.kswapdLoaded,
+      kswapd_read_complete: sim.kswapdLoaded,
+      taskset_available: sim.tasksetLoaded,
+      kswapd_mask: sim.kswapdLoaded ? sim.kswapdMask : '',
+      kswapd_cpus_allowed: cpus,
+      kswapd_threads: sim.kswapdLoaded ? [{
+        pid: '61', name: 'kswapd0', cpus_allowed: cpus,
+        cpus_allowed_mask: sim.kswapdMask, cpuset: '/'
+      }] : [],
+      memreport_available: sim.memreportLoaded,
+      defaults: { swapin_cma: 'Y', lowfile_dump: 'N', kswapd_mask: 'FF' },
+      stock_defaults: { swapin_cma: 'N', lowfile_dump: 'Y', kswapd_mask: '3F' }
+    };
+  }
+
+  function simRestoreMemory(profile, mode = 'required') {
+    if (!['helios', 'stock'].includes(profile)) {
+      return { ok: false, target: 'memory', requested: String(profile || ''), applied: '', code: 22, message: 'Expected: restore-memory helios|stock [required|optional].' };
+    }
+    if (!['required', 'optional'].includes(mode)) {
+      return { ok: false, target: `memory.${profile}`, requested: mode, applied: '', code: 22, message: 'Restore mode must be required or optional.' };
+    }
+    const values = profile === 'helios' ? ['Y', 'N', 'FF'] : ['N', 'Y', '3F'];
+    const swapAvailable = sim.heliozMmLoaded && sim.hmSwapinLoaded;
+    const lowfileAvailable = sim.heliozMmLoaded && sim.hmLowfileLoaded;
+    let failed = 0, missing = 0, attempted = 0;
+    if (swapAvailable) {
+      attempted++;
+      if (sim.hmSwapinWritable) sim.hmSwapinCma = values[0];
+      else failed++;
+    } else missing++;
+    if (lowfileAvailable) {
+      attempted++;
+      if (sim.hmLowfileWritable) sim.hmLowfileDump = values[1];
+      else failed++;
+    } else missing++;
+    if (sim.kswapdLoaded) {
+      attempted++;
+      if (sim.tasksetLoaded) sim.kswapdMask = values[2];
+      else failed++;
+    } else missing++;
+    if (mode === 'required') failed += missing;
+    const requested = values.join('/');
+    if (attempted === 0) {
+      if (mode === 'optional') {
+        return { ok: true, target: `memory.${profile}`, requested, applied: 'skipped', code: 0, message: 'No optional Memory controls are present; skipped without changing other tuning.' };
+      }
+      return { ok: false, target: `memory.${profile}`, requested, applied: '', code: 127, message: 'No Memory controls are available; nothing was changed.' };
+    }
+    if (failed > 0) {
+      return { ok: false, target: `memory.${profile}`, requested, applied: '', code: 1, message: `${failed} of 3 Memory components failed or were unavailable (${missing} absent). Available writes were attempted; verify every value in Memory status. Nothing was saved.` };
+    }
+    let message = profile === 'helios'
+      ? 'Applied Helios Memory defaults: swapin_cma=Y, lowfile_dump=N, kswapd=FF. Runtime only; CMA migration and fast-core power/scheduling effects are unverified.'
+      : 'Applied stock-kernel Memory behavior: swapin_cma=N, lowfile_dump=Y, kswapd=3F. Runtime only; lowfile_dump=Y can print memory and every process during reclaim.';
+    if (missing > 0) message += ` ${missing} unavailable component(s) were skipped.`;
+    return { ok: true, target: `memory.${profile}`, requested, applied: requested, code: 0, message };
+  }
+
+  function buildSimStatus(scope = 'full') {
     sim.tick++;
     const wave = Math.round(Math.sin(sim.tick / 2.2) * 3800 + Math.cos(sim.tick / 3.7) * 1600);
     const socMc = 48500 + wave + (sim.bigKhz > 2200000 ? 6000 : 0) + (sim.gpuOcKhz > 1100000 ? 4000 : 0);
@@ -249,9 +357,10 @@
     const effTtj = sim.ttjFloorMc > 0 ? Math.max(85000, sim.ttjFloorMc) : 78000;
     const cpuTemps = [socMc - 2600, socMc - 2400, socMc - 2100, socMc - 1900, socMc - 2200, socMc - 2500, socMc - 300, socMc];
 
-    return {
+    const status = {
       ok: true,
       mock: true,
+      scope,
       device: {
         kernel: '5.10.233-HeliosKernel',
         is_helios: true,
@@ -398,6 +507,7 @@
         status_available: sim.heliozLimitsLoaded,
         status_raw: buildSimHeliozStatus(socMc, littleEffKhz, bigEffKhz)
       },
+      memory: buildSimMemory(),
       network: {
         tcp_congestion: sim.tcpCong,
         tcp_available: 'reno cubic bbr',
@@ -472,6 +582,29 @@
         }
       }
     };
+
+    // Match heliosctl's scoped payloads so Preview exercises the same merge
+    // paths and avoids pretending that heavy reads occurred on light refreshes.
+    if (!['overview', 'thermal', 'full'].includes(scope)) {
+      status.thermal = null;
+      status.helioz_limits = null;
+    }
+    if (!['overview', 'memory', 'full'].includes(scope)) status.memory = null;
+    if (!['overview', 'full'].includes(scope)) status.battery = null;
+    if (!['overview', 'network', 'memory', 'full'].includes(scope)) {
+      status.storage = null;
+      status.network = null;
+      status.vm = null;
+    }
+    if (scope === 'overview') {
+      status.cpu_oc.log_raw = '';
+      status.eem.cur_volt_raw = '';
+      status.gpu.opp_table_raw = '';
+      status.gpu.limit_table_raw = '';
+      status.gpu.gpufreq_status_raw = '';
+    }
+    if (scope === 'eem_fast') status.eem.cur_volt_raw = '';
+    return status;
   }
 
   function simConfigError(key, value) {
@@ -500,7 +633,7 @@
     const [a0, a1, a2] = args;
     switch (cmd) {
       case 'status':
-        return buildSimStatus();
+        return buildSimStatus(a0 || 'full');
       case 'set-cpu-oc': {
         const n = Number(a1);
         if (a0 === 'little_khz') {
@@ -583,6 +716,90 @@
         if (a0 === 'hold_budget' && value === 'N') message += ' Firmware may lower power budgets and frequency while TTJ is raised.';
         if (a0 === 'ttj_mc' && value === 0) message += ' Latest firmware-supplied targets were restored.';
         return { ok: true, target: `helioz_limits.${a0}`, requested: String(a1), applied: String(value), code: 0, message };
+      }
+      case 'memory-status':
+      case 'helioz-mm-status':
+        return { ok: true, target: 'memory', memory: buildSimMemory() };
+      case 'set-helioz-mm': {
+        if (args.length !== 2) return { ok: false, code: 22, message: 'Expected swapin_cma|lowfile_dump and Y or N.' };
+        if (!['swapin_cma', 'lowfile_dump'].includes(a0)) return { ok: false, code: 22, message: 'Unknown helioz_mm parameter (swapin_cma|lowfile_dump).' };
+        const available = a0 === 'swapin_cma'
+          ? sim.heliozMmLoaded && sim.hmSwapinLoaded
+          : sim.heliozMmLoaded && sim.hmLowfileLoaded;
+        const writable = a0 === 'swapin_cma' ? sim.hmSwapinWritable : sim.hmLowfileWritable;
+        if (!available) return { ok: false, code: 127, message: `Built-in helioz_mm.${a0} is unavailable in this Preview profile.` };
+        if (!writable) return { ok: false, code: 13, message: `Built-in helioz_mm.${a0} is read-only; its value was not changed.` };
+        const raw = String(a1).toLowerCase();
+        let value;
+        if (['y', '1', 'true'].includes(raw)) value = 'Y';
+        else if (['n', '0', 'false'].includes(raw)) value = 'N';
+        else return { ok: false, code: 22, message: 'Expected Y or N.' };
+        if (a0 === 'swapin_cma') sim.hmSwapinCma = value;
+        else sim.hmLowfileDump = value;
+        let message = 'Runtime only; not saved or re-applied at boot.';
+        if (a0 === 'swapin_cma') {
+          message += value === 'Y'
+            ? ' Swap-in may use CMA pages (Helios default). When a reserved-area owner takes its pages, more migration can take longer; day-of-use impact is unverified.'
+            : ' Stock-kernel behavior: new swap-in pages avoid CMA. Pages already there remain until reclaimed or moved.';
+        } else {
+          message += value === 'Y'
+            ? ' Stock-kernel behavior: below a 300 MB page cache, memory state and one line per process may be printed during reclaim at most once per 10 s, adding overhead when memory is already tight.'
+            : ' Helios default: low-page-cache dumps are off; the kernel-panic dump is unchanged.';
+        }
+        return { ok: true, target: `helioz_mm.${a0}`, requested: value, applied: value, code: 0, message };
+      }
+      case 'set-kswapd-cpus': {
+        if (args.length !== 1) return { ok: false, code: 22, message: 'Expected one hexadecimal CPU mask: 3F or FF.' };
+        const mask = normalizeSimCpuMask(a0);
+        if (!mask) return { ok: false, code: 22, message: 'Must be a nonzero hexadecimal mask from 1 through FF for CPUs 0..7 (for example 3F or 0xFF).' };
+        if (!sim.tasksetLoaded) return { ok: false, code: 127, message: 'taskset is unavailable; kswapd affinity was not changed.' };
+        if (!sim.kswapdLoaded) return { ok: false, code: 127, message: 'No readable kswapd thread was found; affinity was not changed.' };
+        sim.kswapdMask = mask;
+        let message = `Runtime only until reboot; not saved or re-applied at boot. Updated 1 kswapd thread(s) to mask ${mask}.`;
+        if (mask === 'FF') message += ' Helios default: all eight cores. kswapd may share Cortex-A76 cores with foreground apps and increase power; scheduling and day-of-use impact are unverified.';
+        else if (mask === '3F') message += ' Stock-kernel mask: six Cortex-A55 cores (CPUs 0..5).';
+        else if (Number.parseInt(mask, 16) >= 0x40) message += ' This mask includes Cortex-A76 CPUs 6..7; kswapd may share fast cores with foreground apps and increase power.';
+        return { ok: true, target: 'kswapd', requested: mask, applied: mask, code: 0, message };
+      }
+      case 'restore-memory':
+        if (args.length < 1 || args.length > 2) return { ok: false, target: 'memory', requested: a0 || '', applied: '', code: 22, message: 'Expected: restore-memory helios|stock [required|optional].' };
+        return simRestoreMemory(a0, a1 || 'required');
+      case 'memreport': {
+        if (!sim.memreportLoaded) return { ok: false, code: 127, message: 'Bundled read-only memreport.sh is unavailable in this Preview profile.' };
+        const s = buildSimStatus();
+        const m = s.memory;
+        const totalMb = Math.round((Number(s.vm.mem_total_kb) || 0) / 1024);
+        const availMb = Math.round((Number(s.vm.mem_avail_kb) || 0) / 1024);
+        const swapTotalMb = Math.round((Number(s.vm.swap_total_kb) || 0) / 1024);
+        const swapUsedMb = Math.max(0, swapTotalMb - Math.round((Number(s.vm.swap_free_kb) || 0) / 1024));
+        const threads = m.kswapd_threads.length
+          ? m.kswapd_threads.map((t) => `${t.name} pid ${t.pid} cpus ${t.cpus_allowed} cpuset ${t.cpuset} cpu_time 0 s`).join('\n')
+          : 'none of kswapd0 is running';
+        return {
+          ok: true,
+          target: 'memreport',
+          read_only: true,
+          privacy_warning: 'Contains app/package names, device properties, and recent low-memory-killer kills. Review before sharing.',
+          report: [
+            'memreport 1 (Preview simulation — not device data)',
+            `kernel: ${s.device.kernel}`,
+            `device: ${s.device.model} (simulated)`,
+            '',
+            '== summary ==',
+            `RAM                  ${totalMb} MB, available ${availMb} MB`,
+            `swap                 ${swapUsedMb} MB used of ${swapTotalMb} MB (simulated)`,
+            '',
+            '== kernel switches ==',
+            `swapin_cma ${m.swapin_cma_available ? m.swapin_cma : 'not there'}`,
+            `lowfile_dump ${m.lowfile_dump_available ? m.lowfile_dump : 'not there'}`,
+            '',
+            '== kernel threads and lmkd ==',
+            threads,
+            '',
+            '== programs with the most memory (simulated privacy example) ==',
+            '150000 100000 50000 905 2000 com.example.app'
+          ].join('\n')
+        };
       }
       case 'set-net': {
         if (a0 === 'tcp_congestion') sim.tcpCong = a1;
@@ -704,7 +921,15 @@
         sim.ttjFloorMc = 0; sim.gpuCeilMc = 0; sim.cpuCeilMc = 0;
         sim.hlTtjMc = 0; sim.hlHoldBudget = 'Y'; sim.hlFreqLimits = 'Y';
         sim.maintainEnabled = false; sim.ocBoot = false;
-        return { ok: true, message: 'CPU/GPU/EEM/module thermal nodes reset to 0; helioz_limits restored to 0/Y/Y.' };
+        const memoryReset = simRestoreMemory('helios', 'optional');
+        if (!memoryReset.ok) return { ok: false, target: 'reset_all_stock', requested: 'stock', applied: '', code: 1, message: 'Reset completed only partially; Memory could not be restored to Helios defaults Y/N/FF. Verify every live node.' };
+        const memoryMissing = (sim.heliozMmLoaded && sim.hmSwapinLoaded ? 0 : 1) + (sim.heliozMmLoaded && sim.hmLowfileLoaded ? 0 : 1) + (sim.kswapdLoaded ? 0 : 1);
+        const memoryAttempted = 3 - memoryMissing;
+        let memoryResetMessage = 'CPU/GPU/EEM/module thermal nodes reset to 0; helioz_limits restored to 0/Y/Y. Memory runtime controls reset to Helios defaults Y/N/FF where available (not stock Android N/Y/3F).';
+        if (memoryAttempted === 0) memoryResetMessage += ' No Memory interfaces were present; Memory restoration was skipped.';
+        else if (memoryMissing > 0) memoryResetMessage += ` ${memoryMissing} unavailable Memory component(s) were skipped; verify memory-status.`;
+        else memoryResetMessage += ' Readback verified for every available Memory component.';
+        return { ok: true, target: 'reset_all_stock', requested: 'stock', applied: 'stock', code: 0, message: memoryResetMessage };
       case 'apply-tuning-preset': {
         const required = [
           'cpu_little_khz', 'cpu_big_khz', 'cpu_little_uv', 'cpu_big_uv',
@@ -868,7 +1093,9 @@
       return out;
     }
     const line = ['/system/bin/sh', shellQuote(HELIOS_CTL), shellQuote(cmd), ...args.map(shellQuote)].join(' ');
-    const res = await execRaw(line);
+    // The upstream report walks procfs and reads logcat/dmesg; allow it a
+    // longer explicit-generation window without weakening normal command timeouts.
+    const res = await execRaw(line, cmd === 'memreport' ? 60000 : 12000);
     const elapsed = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0;
     const text = (res.stdout || '').trim();
     try {
@@ -889,7 +1116,7 @@
     if (!hasKsu()) {
       const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
       const result = simExec(cmd, args);
-      const status = buildSimStatus();
+      const status = buildSimStatus(scope || 'overview');
       recordTiming(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0, { result, cmd_ms: 0, status });
       return { result, status };
     }
@@ -919,6 +1146,14 @@
       if (typeof opts.cpuLimitLoaded === 'boolean') sim.cpuLimitLoaded = opts.cpuLimitLoaded;
       if (typeof opts.heliozLimitsLoaded === 'boolean') sim.heliozLimitsLoaded = opts.heliozLimitsLoaded;
       if (typeof opts.heliozHeatAvailable === 'boolean') sim.heliozHeatAvailable = opts.heliozHeatAvailable;
+      if (typeof opts.heliozMmLoaded === 'boolean') sim.heliozMmLoaded = opts.heliozMmLoaded;
+      if (typeof opts.swapinCmaLoaded === 'boolean') sim.hmSwapinLoaded = opts.swapinCmaLoaded;
+      if (typeof opts.lowfileDumpLoaded === 'boolean') sim.hmLowfileLoaded = opts.lowfileDumpLoaded;
+      if (typeof opts.swapinCmaWritable === 'boolean') sim.hmSwapinWritable = opts.swapinCmaWritable;
+      if (typeof opts.lowfileDumpWritable === 'boolean') sim.hmLowfileWritable = opts.lowfileDumpWritable;
+      if (typeof opts.kswapdLoaded === 'boolean') sim.kswapdLoaded = opts.kswapdLoaded;
+      if (typeof opts.tasksetLoaded === 'boolean') sim.tasksetLoaded = opts.tasksetLoaded;
+      if (typeof opts.memreportLoaded === 'boolean') sim.memreportLoaded = opts.memreportLoaded;
       if (Number.isSafeInteger(opts.heliozTtjMaxMc) && opts.heliozTtjMaxMc >= 60000 && opts.heliozTtjMaxMc <= 110000) sim.hlTtjMaxMc = opts.heliozTtjMaxMc;
     }
   };
